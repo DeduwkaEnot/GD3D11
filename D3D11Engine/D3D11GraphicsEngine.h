@@ -383,6 +383,8 @@ public:
 
     /** Binds the right shader for the given texture */
     bool BindShaderForTexture( zCTexture* texture, bool forceAlphaTest = false, int zMatAlphaFunc = 0, MaterialInfo::EMaterialType materialInfo = MaterialInfo::MT_None );
+    bool ApplyCustomMaterial( zCMaterial* material, VShaderID baseVS );
+    bool ApplyCustomMaterial( zCMaterial* material, VShaderID baseVS, PShaderID basePS );
 
     /** Copies the depth stencil buffer to DepthStencilBufferCopy */
     void CopyDepthStencil();

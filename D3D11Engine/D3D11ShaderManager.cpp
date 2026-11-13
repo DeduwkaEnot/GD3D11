@@ -5,6 +5,7 @@
 #include "D3D11HDShader.h"
 #include "D3D11GShader.h"
 #include "D3D11CShader.h"
+#include "D3D11Texture.h"
 #include "GothicGraphicsState.h"
 #include "ConstantBufferStructs.h"
 #include "GothicAPI.h"
@@ -18,6 +19,7 @@
 #include "ShaderCacheHash.h"
 #include "SqliteBlobStore.h"
 #include "ByteCursor.h"
+#include "CustomMaterialDefinitions.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -30,6 +32,41 @@
 
 #include <fstream>
 #include <unordered_map>
+
+namespace {
+    std::string NormalizeCustomIncludePath( std::string_view path ) {
+        std::string normalized = NormalizeCustomMaterialName( path );
+        std::replace( normalized.begin(), normalized.end(), '\\', '/' );
+        return normalized;
+    }
+
+    bool IsCustomVertexShader( size_t index ) {
+        return index == static_cast<size_t>( VShaderID::VS_Ex ) ||
+            index == static_cast<size_t>( VShaderID::VS_ExPacked ) ||
+            index == static_cast<size_t>( VShaderID::VS_ExInstancedObj );
+    }
+
+    bool IsCustomPixelShader( size_t index ) {
+        switch ( static_cast<PShaderID>( index ) ) {
+        case PShaderID::PS_Simple_FF:
+        case PShaderID::PS_Diffuse:
+        case PShaderID::PS_DiffuseNormalmapped:
+        case PShaderID::PS_DiffuseNormalmappedFxMap:
+        case PShaderID::PS_DiffuseAlphaTest:
+        case PShaderID::PS_DiffuseNormalmappedAlphaTest:
+        case PShaderID::PS_DiffuseNormalmappedAlphaTestFxMap:
+        case PShaderID::PS_FP_Diffuse:
+        case PShaderID::PS_FP_DiffuseNormalmapped:
+        case PShaderID::PS_FP_DiffuseNormalmappedFxMap:
+        case PShaderID::PS_FP_DiffuseAlphaTest:
+        case PShaderID::PS_FP_DiffuseNormalmappedAlphaTest:
+        case PShaderID::PS_FP_DiffuseNormalmappedAlphaTestFxMap:
+            return true;
+        default:
+            return false;
+        }
+    }
+}
 
 const int NUM_MAX_BONES = 96;
 
@@ -81,11 +118,12 @@ namespace {
     }
 
     uint64_t ComputeCacheKey( const std::string& relFileName, const std::string& source, const char* entryPoint,
-        const char* target, const std::vector<D3D_SHADER_MACRO>& macros ) {
+        const char* target, const std::vector<D3D_SHADER_MACRO>& macros, const std::string& customIncludeFile ) {
         uint64_t h = ShaderCacheHash::HashString( relFileName.c_str() );
         h = ShaderCacheHash::HashBytes( source.data(), source.size(), h );
         h = ShaderCacheHash::HashString( entryPoint, h );
         h = ShaderCacheHash::HashString( target, h );
+        h = ShaderCacheHash::HashString( customIncludeFile.c_str(), h );
         for ( const auto& m : macros ) {
             if ( !m.Name ) continue;
             h = ShaderCacheHash::HashString( m.Name, h );
@@ -190,7 +228,7 @@ D3D11ShaderManager::~D3D11ShaderManager() {
 //--------------------------------------------------------------------------------------
 // Find and compile the specified shader
 //--------------------------------------------------------------------------------------
-HRESULT D3D11ShaderManager::CompileShaderFromFile( const CHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros ) {
+HRESULT D3D11ShaderManager::CompileShaderFromFile( const CHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, const std::string& customIncludeFile ) {
     const std::string relFileName = szFileName;
     const std::string fullPath = Engine::GAPI->GetStartDirectory() + "\\" + relFileName;
 
@@ -198,12 +236,12 @@ HRESULT D3D11ShaderManager::CompileShaderFromFile( const CHAR* szFileName, LPCST
     if ( !srcIn ) {
         // Let the raw compiler produce its usual "file not found"-style error/log.
         auto shaderFile = Toolbox::ToWideChar( szFileName );
-        return CompileShaderFromFileRaw( shaderFile.c_str(), szEntryPoint, szShaderModel, ppBlobOut, makros, nullptr );
+        return CompileShaderFromFileRaw( shaderFile.c_str(), szEntryPoint, szShaderModel, ppBlobOut, makros, nullptr, customIncludeFile );
     }
     std::string source;
     source.assign( std::istreambuf_iterator<char>( srcIn ), std::istreambuf_iterator<char>() );
 
-    const uint64_t cacheKey = ComputeCacheKey( relFileName, source, szEntryPoint, szShaderModel, makros );
+    const uint64_t cacheKey = ComputeCacheKey( relFileName, source, szEntryPoint, szShaderModel, makros, customIncludeFile );
     if ( TryLoadCachedBlob( cacheKey, ppBlobOut ) ) {
         ++g_CacheHits;
         return S_OK;
@@ -212,7 +250,7 @@ HRESULT D3D11ShaderManager::CompileShaderFromFile( const CHAR* szFileName, LPCST
 
     auto shaderFile = Toolbox::ToWideChar( szFileName );
     ShaderDeps deps;
-    HRESULT hr = CompileShaderFromFileRaw( shaderFile.c_str(), szEntryPoint, szShaderModel, ppBlobOut, makros, &deps );
+    HRESULT hr = CompileShaderFromFileRaw( shaderFile.c_str(), szEntryPoint, szShaderModel, ppBlobOut, makros, &deps, customIncludeFile );
     if ( SUCCEEDED( hr ) ) {
         StoreCachedBlob( cacheKey, deps, *ppBlobOut );
     }
@@ -231,7 +269,7 @@ HRESULT D3D11ShaderManager::CompileShaderFromFile( const WCHAR* szFileName, LPCS
     return CompileShaderFromFileRaw( szFileName, szEntryPoint, szShaderModel, ppBlobOut, makros, nullptr );
 }
 
-HRESULT D3D11ShaderManager::CompileShaderFromFileRaw( const WCHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, ShaderDeps* outDeps ) {
+HRESULT D3D11ShaderManager::CompileShaderFromFileRaw( const WCHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, ShaderDeps* outDeps, const std::string& customIncludeFile ) {
     HRESULT hr = S_OK;
 
     DWORD dwShaderFlags = D3DCOMPILE_ENABLE_STRICTNESS;
@@ -259,7 +297,7 @@ HRESULT D3D11ShaderManager::CompileShaderFromFileRaw( const WCHAR* szFileName, L
     // absolute path
     shaderPath = Engine::GAPI->GetStartDirectory().c_str() / shaderPath;
 
-    D3D11FileRelativeInclude includeHandler( shaderPath.parent_path() );
+    D3D11FileRelativeInclude includeHandler( shaderPath.parent_path(), std::filesystem::path( customIncludeFile ) );
 
     hr = D3DCompileFromFile( shaderPath.wstring().c_str(), &m[0], &includeHandler, szEntryPoint, szShaderModel, dwShaderFlags, 0, ppBlobOut, &pErrorBlob);
 
@@ -478,6 +516,8 @@ XRESULT D3D11ShaderManager::LoadShaders( ShaderCategory categories ) {
         // compilationTP->enqueue( [this, si]() { CompileShader( si ); } );
     }
 
+    ReloadCustomMaterials();
+
     // Join all threads (call Threadpool destructor)
     // compilationTP.reset();
 
@@ -521,7 +561,214 @@ XRESULT D3D11ShaderManager::DeleteShaders() {
         shader.reset();
     }
 
+    m_CustomVShaders.clear();
+    m_CustomPShaders.clear();
+    m_CustomMaterials.clear();
+    m_CustomTextureCache.clear();
+    m_CustomTexturesBound = false;
+
     return XR_SUCCESS;
+}
+
+bool D3D11ShaderManager::GetBasePShaderID( const std::shared_ptr<D3D11PShader>& shader, PShaderID& id ) const {
+    if ( !shader ) return false;
+    for ( size_t i = 0; i < PShaders.size(); ++i ) {
+        if ( PShaders[i] == shader ) {
+            id = static_cast<PShaderID>( i );
+            return true;
+        }
+    }
+    return false;
+}
+
+std::shared_ptr<D3D11VShader> D3D11ShaderManager::GetCustomVShader( const std::string& includeFile, VShaderID baseID ) {
+    const std::string key = NormalizeCustomIncludePath( includeFile );
+    auto& variants = m_CustomVShaders[key];
+    const size_t index = static_cast<size_t>( baseID );
+    auto [it, inserted] = variants.try_emplace( index, nullptr );
+    if ( !inserted ) return it->second;
+
+    const auto base = std::find_if( m_Registry.Shaders().begin(), m_Registry.Shaders().end(), [&]( const ShaderInfo& si ) {
+        return si.type == ShaderType::Vertex && si.shaderIndex == index;
+    } );
+    if ( base == m_Registry.Shaders().end() || !IsCustomVertexShader( index ) ) return nullptr;
+
+    ShaderInfo custom = *base;
+    custom.name = "Custom_" + ( includeFile.empty() ? std::string( "Default" ) : std::filesystem::path( includeFile ).filename().string() ) + "_" + base->name;
+    custom.customIncludeFile = includeFile;
+    custom.shaderMakros.push_back( { "CUSTOM_MATERIAL_SHADER", "1" } );
+    if ( !includeFile.empty() ) custom.shaderMakros.push_back( { "CUSTOM_VERTEX_SHADER_INCLUDE", "1" } );
+    std::vector<D3D_SHADER_MACRO> macros = custom.shaderMakros;
+    if ( custom.macroBuilder ) custom.macroBuilder( macros );
+
+    auto shader = std::make_shared<D3D11VShader>();
+    const std::string shaderPath = "system\\GD3D11\\shaders\\" + custom.fileName;
+    if ( XR_SUCCESS != shader->LoadShader( custom, macros, shaderPath.c_str() ) ) {
+        Logging::Err( "Failed to compile custom vertex shader include '{}'.", includeFile );
+        return nullptr;
+    }
+    it->second = std::move( shader );
+    return it->second;
+}
+
+std::shared_ptr<D3D11PShader> D3D11ShaderManager::GetCustomPShader( const std::string& includeFile, PShaderID baseID ) {
+    const std::string key = NormalizeCustomIncludePath( includeFile );
+    auto& variants = m_CustomPShaders[key];
+    const size_t index = static_cast<size_t>( baseID );
+    auto [it, inserted] = variants.try_emplace( index, nullptr );
+    if ( !inserted ) return it->second;
+
+    if ( !IsCustomPixelShader( index ) ) return nullptr;
+    const auto base = std::find_if( m_Registry.Shaders().begin(), m_Registry.Shaders().end(), [&]( const ShaderInfo& si ) {
+        return si.type == ShaderType::Pixel && si.shaderIndex == index;
+    } );
+    if ( base == m_Registry.Shaders().end() ) return nullptr;
+
+    ShaderInfo custom = *base;
+    custom.name = "Custom_" + std::filesystem::path( includeFile ).filename().string() + "_" + base->name;
+    custom.customIncludeFile = includeFile;
+    custom.shaderMakros.push_back( { "CUSTOM_MATERIAL_SHADER", "1" } );
+    std::vector<D3D_SHADER_MACRO> macros = custom.shaderMakros;
+    if ( custom.macroBuilder ) custom.macroBuilder( macros );
+
+    auto shader = std::make_shared<D3D11PShader>();
+    const std::string shaderPath = "system\\GD3D11\\shaders\\" + custom.fileName;
+    if ( XR_SUCCESS != shader->LoadShader( custom, macros, shaderPath.c_str() ) ) {
+        Logging::Err( "Failed to compile custom pixel shader include '{}'.", includeFile );
+        return nullptr;
+    }
+    it->second = std::move( shader );
+    return it->second;
+}
+
+void D3D11ShaderManager::LoadCustomMaterialTextures( CustomMaterialRuntime& material ) {
+    if ( material.texturesLoaded ) return;
+    material.texturesLoaded = true;
+    material.textures.reserve( material.definition.textures.size() );
+
+    const std::filesystem::path textureRoot = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
+        "system" / "GD3D11" / "textures" / "CustomMaterials";
+    for ( const std::string& textureName : material.definition.textures ) {
+        const std::filesystem::path path = ( textureRoot / textureName ).lexically_normal();
+        const std::string cacheKey = NormalizeCustomIncludePath( path.string() );
+        auto cached = m_CustomTextureCache.find( cacheKey );
+        if ( cached != m_CustomTextureCache.end() ) {
+            material.textures.push_back( cached->second );
+            continue;
+        }
+
+        std::shared_ptr<D3D11Texture> texture;
+        std::error_code ec;
+        if ( std::filesystem::exists( path, ec ) && !ec ) {
+            auto candidate = std::make_shared<D3D11Texture>();
+            if ( XR_SUCCESS == candidate->Init( path.string() ) ) {
+                texture = std::move( candidate );
+            } else {
+                Logging::Wrn( "Failed to load custom material texture '{}'.", path.string() );
+            }
+        } else {
+            Logging::Wrn( "Custom material texture '{}' was not found.", path.string() );
+        }
+
+        m_CustomTextureCache.emplace( cacheKey, texture );
+        material.textures.push_back( std::move( texture ) );
+    }
+}
+
+bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VShaderID baseVS, PShaderID basePS,
+    std::shared_ptr<D3D11VShader>& activeVS, std::shared_ptr<D3D11PShader>& activePS ) {
+    const auto baseVertexShader = GetVShader( baseVS );
+    const auto basePixelShader = GetPShader( basePS );
+    const auto materialIt = m_CustomMaterials.find( NormalizeCustomMaterialName( materialName ) );
+    const bool supported = materialIt != m_CustomMaterials.end() && IsCustomPixelShader( static_cast<size_t>( basePS ) );
+
+    std::shared_ptr<D3D11VShader> vertexShader = baseVertexShader;
+    std::shared_ptr<D3D11PShader> pixelShader = basePixelShader;
+    CustomMaterialRuntime* material = nullptr;
+    if ( supported ) {
+        material = &materialIt->second;
+        vertexShader = GetCustomVShader( material->definition.vertexShader, baseVS );
+        pixelShader = GetCustomPShader( material->definition.pixelShader, basePS );
+        if ( !vertexShader || !pixelShader ) {
+            vertexShader = baseVertexShader;
+            pixelShader = basePixelShader;
+            material = nullptr;
+        }
+    }
+
+    bool changed = false;
+    if ( activeVS != vertexShader ) {
+        activeVS = vertexShader;
+        if ( activeVS ) activeVS->Apply();
+        changed = true;
+    }
+    if ( activePS != pixelShader ) {
+        activePS = pixelShader;
+        if ( activePS ) activePS->Apply();
+        changed = true;
+    }
+
+    D3D11GraphicsEngineBase* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
+    if ( !material ) {
+        if ( m_CustomTexturesBound && engine ) {
+            ID3D11ShaderResourceView* empty[10] = {};
+            engine->GetContext()->PSSetShaderResources( 10, static_cast<UINT>( std::size( empty ) ), empty );
+            m_CustomTexturesBound = false;
+        }
+        return changed;
+    }
+
+    LoadCustomMaterialTextures( *material );
+    ID3D11ShaderResourceView* resources[10] = {};
+    for ( size_t i = 0; i < material->textures.size(); ++i ) {
+        if ( material->textures[i] )
+            resources[i] = material->textures[i]->GetShaderResourceView().Get();
+    }
+    engine->GetContext()->PSSetShaderResources( 10, static_cast<UINT>( std::size( resources ) ), resources );
+    m_CustomTexturesBound = true;
+
+    const auto& parameters = material->definition.pixelShaderParameters;
+    const float emptyParameters[4] = {};
+    activePS->UpdateBuffer( 10, parameters.empty() ? emptyParameters : parameters.data(),
+        parameters.empty() ? sizeof( emptyParameters ) : parameters.size() * sizeof( float ) );
+    const float autoParameters[4] = { static_cast<float>( Engine::GAPI->GetTimeSeconds() ), 0, 0, 0 };
+    activePS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
+    activeVS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
+    return changed;
+}
+
+void D3D11ShaderManager::ReloadCustomMaterials() {
+    const std::filesystem::path configPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
+        "system" / "GD3D11" / "shaders" / "CustomMaterials.json";
+    std::error_code ec;
+    std::vector<CustomMaterialDefinition> definitions;
+    if ( std::filesystem::exists( configPath, ec ) && !ec ) {
+        std::string error;
+        if ( !LoadCustomMaterialDefinitions( configPath.string(), definitions, error ) ) {
+            Logging::Wrn( "Could not load '{}': {}. Keeping the active custom materials.", configPath.string(), error );
+            return;
+        }
+    }
+
+    if ( m_CustomTexturesBound && Engine::GraphicsEngine ) {
+        auto* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
+        ID3D11ShaderResourceView* empty[10] = {};
+        engine->GetContext()->PSSetShaderResources( 10, static_cast<UINT>( std::size( empty ) ), empty );
+    }
+    m_CustomTexturesBound = false;
+    m_CustomMaterials.clear();
+    m_CustomVShaders.clear();
+    m_CustomPShaders.clear();
+    m_CustomTextureCache.clear();
+
+    for ( CustomMaterialDefinition& definition : definitions ) {
+        const std::string key = NormalizeCustomMaterialName( definition.name );
+        CustomMaterialRuntime runtime;
+        runtime.definition = std::move( definition );
+        m_CustomMaterials.emplace( key, std::move( runtime ) );
+    }
+    if ( !m_CustomMaterials.empty() )
+        Logging::Inf( "Loaded {} custom material definitions.", m_CustomMaterials.size() );
 }
 
 void D3D11ShaderManager::UpdateShaderInfo( ShaderInfo& shader ) {

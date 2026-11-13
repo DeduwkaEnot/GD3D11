@@ -5,9 +5,20 @@
 #include "D3D11HDShader.h"
 #include "D3D11GShader.h"
 #include "D3D11CShader.h"
+#include "CustomMaterialDefinitions.h"
 #include <cstdint>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
+
+class D3D11Texture;
+
+struct CustomMaterialRuntime {
+    CustomMaterialDefinition definition;
+    std::vector<std::shared_ptr<D3D11Texture>> textures;
+    bool texturesLoaded = false;
+};
 
 class D3D11ShaderManager {
 public:
@@ -16,7 +27,7 @@ public:
 
     // Compiles the shader from file and outputs error messages if needed. Cached on disk in
     // system\GD3D11\shadercache\D3D11\; delete that directory to force a full recompile.
-    static HRESULT CompileShaderFromFile( const CHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros );
+    static HRESULT CompileShaderFromFile( const CHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, const std::string& customIncludeFile = {} );
     static HRESULT CompileShaderFromFile( const WCHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel, ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros );
 
     static void LogAndResetCacheStats( const char* context );
@@ -46,12 +57,22 @@ public:
     std::shared_ptr<D3D11GShader>& GetGShader( GShaderID id ) { return GShaders[static_cast<size_t>(id)]; }
     std::shared_ptr<D3D11CShader>& GetCShader( CShaderID id ) { return CShaders[static_cast<size_t>(id)]; }
 
+    /** Applies per-material D3D11 shader overrides after the renderer selected its regular shaders. */
+    bool GetBasePShaderID( const std::shared_ptr<D3D11PShader>& shader, PShaderID& id ) const;
+    bool ApplyCustomMaterial( std::string_view materialName, VShaderID baseVS, PShaderID basePS,
+        std::shared_ptr<D3D11VShader>& activeVS, std::shared_ptr<D3D11PShader>& activePS );
+    void ReloadCustomMaterials();
+
 private:
     // Uncached compile; outDeps, when non-null, receives every #include resolved.
     static HRESULT CompileShaderFromFileRaw( const WCHAR* szFileName, LPCSTR szEntryPoint, LPCSTR szShaderModel,
-        ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, ShaderDeps* outDeps );
+        ID3DBlob** ppBlobOut, const std::vector<D3D_SHADER_MACRO>& makros, ShaderDeps* outDeps,
+        const std::string& customIncludeFile = {} );
 
     XRESULT CompileShader( ShaderInfo& si );
+    std::shared_ptr<D3D11VShader> GetCustomVShader( const std::string& includeFile, VShaderID baseID );
+    std::shared_ptr<D3D11PShader> GetCustomPShader( const std::string& includeFile, PShaderID baseID );
+    void LoadCustomMaterialTextures( CustomMaterialRuntime& material );
 
     void UpdateVShader( size_t index, D3D11VShader* shader ) { std::unique_lock<std::mutex> lock( _VShaderMutex ); VShaders[index].reset( shader ); }
     void UpdatePShader( size_t index, D3D11PShader* shader ) { std::unique_lock<std::mutex> lock( _PShaderMutex );  PShaders[index].reset( shader ); }
@@ -84,4 +105,10 @@ private:
 
     /** ShaderRegistry::ComputeSourceTreeStamp, taken once per LoadShaders pass */
     uint64_t m_SourceTreeStamp = 0;
+
+    std::unordered_map<std::string, CustomMaterialRuntime> m_CustomMaterials;
+    std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11VShader>>> m_CustomVShaders;
+    std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11PShader>>> m_CustomPShaders;
+    std::unordered_map<std::string, std::shared_ptr<D3D11Texture>> m_CustomTextureCache;
+    bool m_CustomTexturesBound = false;
 };

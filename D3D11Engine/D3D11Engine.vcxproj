@@ -1161,6 +1161,7 @@ copy "$(OutDir)$(TargetName).pdb" "$(G1_SYSTEM_PATH)\ddraw.pdb"</Command>
     <ClInclude Include="RGTextureDesc.h" />
     <ClInclude Include="ShaderCategory.h" />
     <ClInclude Include="ShaderRegistry.h" />
+    <ClInclude Include="CustomMaterialDefinitions.h" />
     <ClInclude Include="TransparencyQueue.h" />
     <ClInclude Include="VulkanEngine\VulkanCommon.h" />
     <ClInclude Include="VulkanEngine\VulkanDevice.h" />
@@ -1395,6 +1396,7 @@ copy "$(OutDir)$(TargetName).pdb" "$(G1_SYSTEM_PATH)\ddraw.pdb"</Command>
     </ClCompile>
     <ClCompile Include="D3D7\MyDirectDrawSurface7.cpp" />
     <ClCompile Include="ShaderRegistry.cpp" />
+    <ClCompile Include="CustomMaterialDefinitions.cpp" />
     <ClCompile Include="Detours\modules.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ForcedIncludeFiles>

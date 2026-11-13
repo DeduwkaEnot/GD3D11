@@ -807,6 +807,9 @@
     <ClInclude Include="ShaderRegistry.h">
       <Filter>Engine</Filter>
     </ClInclude>
+    <ClInclude Include="CustomMaterialDefinitions.h">
+      <Filter>Engine</Filter>
+    </ClInclude>
     <ClInclude Include="TransparencyQueue.h">
       <Filter>Engine</Filter>
     </ClInclude>
@@ -1150,6 +1153,9 @@
       <Filter>Engine\D3D11</Filter>
     </ClCompile>
     <ClCompile Include="ShaderRegistry.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
+    <ClCompile Include="CustomMaterialDefinitions.cpp">
       <Filter>Engine</Filter>
     </ClCompile>
     <ClCompile Include="UIRenderer2D.cpp">

@@ -143,12 +143,12 @@ struct LightGrid
     uint Mask[FP_MASK_WORDS];
 };
 
-StructuredBuffer<TiledPointLight> FP_Lights : register( t8 );
-StructuredBuffer<LightGrid> FP_LightGrid : register( t9 );
+// Slots t10-t19 are reserved for custom material textures.
+StructuredBuffer<TiledPointLight> FP_Lights : register( t22 );
+StructuredBuffer<LightGrid> FP_LightGrid : register( t23 );
 // Overlay tier: only this frame's movers, min'd with the static core cube (HI half of ShadowCubeIndex).
-// t12/t13 are the shadow and AO masks, so this lands at t14.
-TextureCubeArray FP_ShadowDynCubeArray : register( t14 );
-TextureCubeArray FP_ShadowStaticCubeArray : register( t15 ); // core tier, LO half of ShadowCubeIndex
+TextureCubeArray FP_ShadowDynCubeArray : register( t28 );
+TextureCubeArray FP_ShadowStaticCubeArray : register( t29 ); // core tier, LO half of ShadowCubeIndex
 
 // ============================================
 // Point Light Accumulation (matches CS_TiledShading.hlsl)

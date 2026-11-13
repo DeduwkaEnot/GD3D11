@@ -36,6 +36,13 @@ Texture2D	TX_DetailTexture : register( t20 );
 #include <MaterialFx.h>
 #include <include/FarField.h>
 
+#ifndef CUSTOM_MATERIAL_SHADER
+#define CUSTOM_MATERIAL_SHADER 0
+#endif
+#if CUSTOM_MATERIAL_SHADER
+#include <CUSTOM_PS>
+#endif
+
 // ZenGin's MUL2 detail stage, folded into the gamma-space albedo (exact for diffuse light).
 float3 ApplyDetailTexture( float3 albedo, float2 uv )
 {
@@ -62,10 +69,10 @@ float3 ApplyEnvMap( float3 color, float3 nrmVS, float3 viewPosVS, float objectLi
 
 #ifdef FORWARD_PLUS
 #include <include/ForwardPlusLighting.hlsl>
-// Pre-computed screen-space CSM shadow mask from the shadow mask pre-pass (bound at t12)
-Texture2D FP_ShadowMask : register( t12 );
+// Slots t10-t19 are reserved for custom material textures.
+Texture2D FP_ShadowMask : register( t30 );
 // Screen-space AO mask (R8). Applied to indirect light only. White = no occlusion.
-Texture2D FP_AOMask : register( t13 );
+Texture2D FP_AOMask : register( t31 );
 #endif
 
 //--------------------------------------------------------------------------------------
@@ -78,14 +85,26 @@ struct PS_INPUT
 	float4 vDiffuse			: TEXCOORD2;
 	float3 vNormalVS		: TEXCOORD4;
 	float3 vViewPosition	: TEXCOORD5;
+#if CUSTOM_MATERIAL_SHADER
+	float4 vCurrClipPos     : TEXCOORD10;
+	float4 vPrevClipPos     : TEXCOORD11;
+#else
 	float4 vCurrClipPos     : TEXCOORD6;  // Current clip position for velocity (from instanced VS)
 	float4 vPrevClipPos     : TEXCOORD7;  // Previous clip position for velocity (from instanced VS)
+#endif
 	// Precomputed view-space tangent (xyz) + bitangent handedness (w). Appended LAST so existing
 	// interpolator registers stay put. Zero for geometry that doesn't supply one (perturb_normal
 	// then falls back to screen-space derivatives).
 	float4 vTangent			: TEXCOORD3;
 	float4 vPosition		: SV_POSITION;
+#if CUSTOM_MATERIAL_SHADER
+	#ifdef CUSTOM_PS_INPUT
+	CUSTOM_PS_INPUT
+	#endif
+	float4 vFarField		: TEXCOORD12;
+#else
 	float4 vFarField		: TEXCOORD8;   // static-light far field (VS_ExPacked / VS_ExInstancedObj): rgb irradiance, w valid
+#endif
 };
 
 // Calculate screen-space velocity from clip positions
@@ -129,6 +148,9 @@ FORWARD_PLUS_PS_OUTPUT PSMain( PS_INPUT Input )
 
 	float alphaCoverage = DoAlphaTestCoverage(color.a);
 #endif
+	#ifdef CUSTOM_COLOR
+	CUSTOM_COLOR
+	#endif
 	color.rgb = ApplyDetailTexture(color.rgb, Input.vTexcoord);
 
 #if NORMALMAPPING == 1
@@ -254,6 +276,9 @@ DEFERRED_PS_OUTPUT PSMain( PS_INPUT Input ) : SV_TARGET
 	// WorldMesh can always do the alphatest
 	DoAlphaTest(color.a);
 #endif
+	#ifdef CUSTOM_COLOR
+	CUSTOM_COLOR
+	#endif
 	
 	// Apply normalmapping if wanted
 #if NORMALMAPPING == 1

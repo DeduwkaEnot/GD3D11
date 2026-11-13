@@ -17,8 +17,8 @@ public:
     // (absolute path, content hash) of every file resolved; feeds the on-disk shader cache key.
     using Deps = std::vector<std::pair<std::string, uint64_t>>;
 
-    explicit D3D11FileRelativeInclude( std::filesystem::path rootDir )
-        : RootDir( std::move( rootDir ) )
+    explicit D3D11FileRelativeInclude( std::filesystem::path rootDir, std::filesystem::path customIncludeFile = {} )
+        : RootDir( std::move( rootDir ) ), CustomIncludeFile( std::move( customIncludeFile ) )
     {
     }
 
@@ -40,6 +40,7 @@ public:
 
 private:
     std::filesystem::path RootDir;
+    std::filesystem::path CustomIncludeFile;
 
     // key: pointer handed to compiler (ppData), value: directory of that include
     std::unordered_map<const void*, std::filesystem::path> ParentDirByData;

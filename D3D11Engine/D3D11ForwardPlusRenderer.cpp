@@ -305,7 +305,7 @@ void D3D11ForwardPlusRenderer::AddGeometryPasses(
             auto atmoCB = sky->GetAtmosphereCB();
             engine.BindDynamicCBToPixelShader( 1, engine.AllocateDynamicCB( &atmoCB, sizeof( atmoCB ) ) );
 
-            // --- Bind light SRVs (t8-t11) from tiled deferred ---
+            // --- Bind light SRVs (t22-t25) from tiled deferred ---
             auto* tiledDeferred = shadowMaps->GetTiledDeferred();
             if ( tiledDeferred ) {
                 // t10 was the flat light-index list; the clustered grid carries a bitmask instead, so the
@@ -316,31 +316,31 @@ void D3D11ForwardPlusRenderer::AddGeometryPasses(
                     nullptr,
                     nullptr,
                 };
-                context->PSSetShaderResources( 8, 4, lightSRVs );
+                context->PSSetShaderResources( 22, 4, lightSRVs );
 
-                // --- Point-shadow overlay tier at t14, core tier at t15 (t12/t13 are the shadow/AO masks) ---
+                // --- Point-shadow overlay tier at t28, core tier at t29 ---
                 // Either may be null: a light only ever carries the half of its index whose array exists.
                 ID3D11ShaderResourceView* dynCubeSRV = tiledDeferred->IsDynShadowArrayCreated()
                     ? tiledDeferred->GetShadowDynCubeArraySRV() : nullptr;
-                context->PSSetShaderResources( 14, 1, &dynCubeSRV );
+                context->PSSetShaderResources( 28, 1, &dynCubeSRV );
 
                 ID3D11ShaderResourceView* staticCubeSRV = tiledDeferred->IsStaticShadowArrayCreated()
                     ? tiledDeferred->GetShadowStaticCubeArraySRV() : nullptr;
-                context->PSSetShaderResources( 15, 1, &staticCubeSRV );
+                context->PSSetShaderResources( 29, 1, &staticCubeSRV );
             }
 
-            // --- Bind shadow mask at t12 ---
+            // --- Bind shadow mask at t30 ---
             ID3D11ShaderResourceView* shadowMaskSRV = ( useScreenSpaceShadowMask && shadowMask )
                 ? shadowMask->GetShaderResView().Get()
                 : nullptr;
-            context->PSSetShaderResources( 12, 1, &shadowMaskSRV );
+            context->PSSetShaderResources( 30, 1, &shadowMaskSRV );
 
-            // --- Bind screen-space AO mask at t13 (indirect light only; white = no occlusion) ---
+            // --- Bind screen-space AO mask at t31 (indirect light only; white = no occlusion) ---
             auto* aoMaskTex = ( aoMaskResource != RG_INVALID_HANDLE )
                 ? graph.GetPhysicalTexture( aoMaskResource ) : nullptr;
             ID3D11ShaderResourceView* aoMaskSRV = aoMaskTex ? aoMaskTex->GetShaderResView().Get()
                 : engine.GetWhiteTexture()->GetShaderResourceView().Get();
-            context->PSSetShaderResources( 13, 1, &aoMaskSRV );
+            context->PSSetShaderResources( 31, 1, &aoMaskSRV );
 
             // Draw all world geometry with Forward+ shaders
             Engine::GAPI->DrawWorldMeshNaive();
@@ -351,8 +351,8 @@ void D3D11ForwardPlusRenderer::AddGeometryPasses(
             // --- Unbind light SRVs, shadow mask and AO mask ---
             context->PSSetShaderResources( 3, 1, s_nullSRVs );
             context->PSSetShaderResources( 6, 1, s_nullSRVs );
-            context->PSSetShaderResources( 8, 4, s_nullSRVs );
-            context->PSSetShaderResources( 12, 4, s_nullSRVs ); // shadow mask, AO mask, dynamic + static-only shadow cubes
+            context->PSSetShaderResources( 22, 4, s_nullSRVs );
+            context->PSSetShaderResources( 28, 4, s_nullSRVs ); // shadow/AO masks and point-shadow cubes
 
             // Restore default depth comparison
             depthState.SetDefault();

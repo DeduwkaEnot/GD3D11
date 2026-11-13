@@ -640,6 +640,8 @@ size_t ShaderRegistry::ComputeShaderHash( const ShaderInfo& si, uint64_t sourceT
     h = HashCombine( h, static_cast<size_t>( sourceTreeStamp ) );
     h = HashCombine( h, static_cast<size_t>( sourceTreeStamp >> 32 ) );
 
+    h = HashCombine( h, std::hash<std::string_view>{}( si.customIncludeFile ) );
+
     // Hash per-shader macros
     for ( const auto& macro : si.shaderMakros ) {
         if ( macro.Name )       h = HashCombine( h, std::hash<std::string_view>{}( macro.Name ) );

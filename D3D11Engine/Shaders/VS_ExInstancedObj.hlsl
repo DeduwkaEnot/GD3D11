@@ -6,6 +6,32 @@
 #include "include/FarField.h"
 #include "MaterialFx.h"
 
+#ifndef CUSTOM_MATERIAL_SHADER
+#define CUSTOM_MATERIAL_SHADER 0
+#endif
+#if CUSTOM_MATERIAL_SHADER
+#ifndef CUSTOM_VERTEX_SHADER_INCLUDE
+#define CUSTOM_VERTEX_SHADER_INCLUDE 0
+#endif
+#if CUSTOM_VERTEX_SHADER_INCLUDE
+#include <CUSTOM_PS>
+#endif
+#ifndef CUSTOM_VS_OUTPUT
+#define CUSTOM_VS_OUTPUT \
+    float3 vWorldPosition : TEXCOORD6; \
+    float3 vNormal : TEXCOORD7; \
+    float3 vLocalPosition : TEXCOORD8; \
+    float3 vNormalLocal : TEXCOORD9;
+#endif
+#ifndef CUSTOM_VS
+#define CUSTOM_VS \
+    Output.vWorldPosition = positionWorld; \
+    Output.vNormal = mul(Input.vNormal, (float3x3)M_World); \
+    Output.vLocalPosition = Input.vPosition; \
+    Output.vNormalLocal = Input.vNormal;
+#endif
+#endif
+
 cbuffer Matrices_PerFrame : register( b0 )
 {
 	VS_ExConstantBuffer_PerFrame frame;
@@ -70,12 +96,22 @@ struct VS_OUTPUT
     float4 vDiffuse         : TEXCOORD2;
     float3 vNormalVS        : TEXCOORD4;
     float3 vViewPosition    : TEXCOORD5;
+#if CUSTOM_MATERIAL_SHADER
+    float4 vCurrClipPos     : TEXCOORD10;
+    float4 vPrevClipPos     : TEXCOORD11;
+#else
     float4 vCurrClipPos     : TEXCOORD6;  // Current clip position for velocity
     float4 vPrevClipPos     : TEXCOORD7;  // Previous clip position for velocity
+#endif
     float4 vTangent         : TEXCOORD3;  // no precomputed tangent -> zero (PS falls back to ddx/ddy)
 
     float4 vPosition        : SV_POSITION;
+#if CUSTOM_MATERIAL_SHADER
+    float4 vFarField        : TEXCOORD12;
+    CUSTOM_VS_OUTPUT
+#else
     float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
+#endif
 };
 
 #if SHD_WIND
@@ -248,6 +284,12 @@ VS_OUTPUT VSMain( VS_INPUT Input )
     float3 worldPos = mul(InstWorld(Input), float4(position, 1.0));
     worldPos += MaterialWaveOffset(worldPos, false);
 
+#if CUSTOM_MATERIAL_SHADER
+    float3 positionWorld = worldPos;
+    float4x4 M_World = transpose( float4x4( Input.InstanceWorld0, Input.InstanceWorld1,
+        Input.InstanceWorld2, float4( 0, 0, 0, 1 ) ) );
+#endif
+
     // Calculate previous world position for motion vectors
     float3 prevWorldPos = mul(InstPrevWorld(Input), float4(prevPosition, 1.0));
     prevWorldPos += MaterialWaveOffset(prevWorldPos, true);
@@ -267,6 +309,10 @@ VS_OUTPUT VSMain( VS_INPUT Input )
     Output.vCurrClipPos = mul(float4(worldPos, 1.0), frame.M_UnjitteredViewProj);
     Output.vPrevClipPos = mul(float4(prevWorldPos, 1.0), frame.M_PrevViewProj);
     Output.vTangent = float4(0,0,0,0);
+
+#if CUSTOM_MATERIAL_SHADER
+    CUSTOM_VS
+#endif
 
     return Output;
 }

@@ -5,6 +5,32 @@
 #include "Globals_VS_ExConstants.h"
 #include "MaterialFx.h"
 
+#ifndef CUSTOM_MATERIAL_SHADER
+#define CUSTOM_MATERIAL_SHADER 0
+#endif
+#if CUSTOM_MATERIAL_SHADER
+#ifndef CUSTOM_VERTEX_SHADER_INCLUDE
+#define CUSTOM_VERTEX_SHADER_INCLUDE 0
+#endif
+#if CUSTOM_VERTEX_SHADER_INCLUDE
+#include <CUSTOM_PS>
+#endif
+#ifndef CUSTOM_VS_OUTPUT
+#define CUSTOM_VS_OUTPUT \
+	float3 vWorldPosition : TEXCOORD6; \
+	float3 vNormal : TEXCOORD7; \
+	float3 vLocalPosition : TEXCOORD8; \
+	float3 vNormalLocal : TEXCOORD9;
+#endif
+#ifndef CUSTOM_VS
+#define CUSTOM_VS \
+	Output.vWorldPosition = positionWorld; \
+	Output.vNormal = mul(Input.vNormal, (float3x3)M_World); \
+	Output.vLocalPosition = Input.vPosition; \
+	Output.vNormalLocal = Input.vNormal;
+#endif
+#endif
+
 cbuffer Matrices_PerFrame : register( b0 )
 {
 	VS_ExConstantBuffer_PerFrame frame;
@@ -35,11 +61,20 @@ struct VS_OUTPUT
 	float4 vDiffuse			: TEXCOORD2;
 	float3 vNormalVS		: TEXCOORD4;
 	float3 vViewPosition	: TEXCOORD5;
+#if CUSTOM_MATERIAL_SHADER
+	float4 vCurrClipPos     : TEXCOORD10;
+	float4 vPrevClipPos     : TEXCOORD11;
+	float4 vFarField		: TEXCOORD12;
+	CUSTOM_VS_OUTPUT
+#else
 	float4 vCurrClipPos     : TEXCOORD6;
 	float4 vPrevClipPos     : TEXCOORD7;
+#endif
 	float4 vTangent			: TEXCOORD3;   // no precomputed tangent here -> zero (PS falls back to ddx/ddy)
 	float4 vPosition		: SV_POSITION;
+#if !CUSTOM_MATERIAL_SHADER
 	float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
+#endif
 };
 
 //--------------------------------------------------------------------------------------
@@ -52,6 +87,9 @@ VS_OUTPUT VSMain( VS_INPUT Input )
 	//Input.vPosition = float3(-Input.vPosition.x, Input.vPosition.y, -Input.vPosition.z);
 	
 	float3 positionWorld = mul(float4(Input.vPosition,1), cbInstance.M_World).xyz;
+	#if CUSTOM_MATERIAL_SHADER
+	float4x4 M_World = cbInstance.M_World;
+	#endif
 	
 	//Output.vPosition = float4(Input.vPosition, 1);
 	Output.vPosition = mul( float4(positionWorld,1), frame.M_ViewProj);
@@ -69,6 +107,9 @@ VS_OUTPUT VSMain( VS_INPUT Input )
     Output.vPrevClipPos = mul(float4(positionWorld, 1.0), frame.M_PrevViewProj);
 	
 	Output.vFarField = 0;
+	#if CUSTOM_MATERIAL_SHADER
+	CUSTOM_VS
+	#endif
 	return Output;
 }
 

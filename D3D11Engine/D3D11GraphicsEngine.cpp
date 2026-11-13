@@ -4975,7 +4975,15 @@ void D3D11GraphicsEngine::DrawWorldTransparencyRun( std::span<const TransparentI
 
             if ( lastMat != mat ) {
                 //Get the right shader for it
-                BindShaderForTexture( texture, false, alphaFunc, meshKey.Info->MaterialType );
+                const bool shaderChanged = BindShaderForTexture( texture, false, alphaFunc, meshKey.Info->MaterialType );
+                const bool customShaderChanged = ApplyCustomMaterial( mat, VShaderID::VS_ExPacked );
+                if ( shaderChanged || customShaderChanged ) {
+                    ActivePS->UpdateBuffer( "FFPipelineConstantBuffer", &Engine::GAPI->GetRendererState().GraphicsState,
+                        sizeof( Engine::GAPI->GetRendererState().GraphicsState ) );
+                    GSky* sky = Engine::GAPI->GetSky();
+                    ActivePS->UpdateBuffer( "Atmosphere", &sky->GetAtmosphereCB(), sizeof( sky->GetAtmosphereCB() ) );
+                    BindDynamicCBToPixelShader( 3, InfiniteRangeCB );
+                }
                 lastMat = mat;
             }
 
@@ -5566,6 +5574,7 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
 
     // Now draw the actual pixels
     zCTexture* bound = nullptr;
+    zCMaterial* boundMaterial = nullptr;
     if ( !meshList.empty() ) {
         ZoneScopedN( "DrawWorldMesh::OpaqueSubmission" );
         auto _scopeOpaqueSubmission = RecordGraphicsEvent( GE_NAME( "DrawWorldMesh::OpaqueSubmission" ) );
@@ -5579,10 +5588,12 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
         
         for ( size_t i = 0; i < numMeshes; i++ ) {
             auto const& mesh = meshList[i];
-            const auto tex = mesh.Range.Key.Material->GetAniTexture();
+            zCMaterial* const material = mesh.Range.Key.Material;
+            const auto tex = material ? material->GetAniTexture() : nullptr;
 
-            if ( tex != bound &&
+            if ( ( tex != bound || material != boundMaterial ) &&
                 Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh > 1 ) {
+                if ( !tex || !material ) continue;
                 MyDirectDrawSurface7* surface = tex->GetSurface();
                 ID3D11ShaderResourceView* srv[3];
                 MaterialInfo* info = mesh.Range.Key.Info;
@@ -5606,9 +5617,9 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                 GetContext()->PSSetShaderResources( 0, 3, srv );
 
                 // Get the right shader for it
-                if ( BindShaderForTexture( tex, false,
-                    zMAT_ALPHA_FUNC_MAT_DEFAULT ) ) { // default alpha stuff, we defer blend/add
-                    // shader changed? update buffers.
+                const bool shaderChanged = BindShaderForTexture( tex, false, zMAT_ALPHA_FUNC_MAT_DEFAULT );
+                const bool customShaderChanged = ApplyCustomMaterial( material, VShaderID::VS_ExPacked );
+                if ( shaderChanged || customShaderChanged ) {
                     updatePSBuffers();
                 }
 
@@ -5631,6 +5642,7 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                     lastMatCbAllocation = materialInfoBufferAllocation;
                 }
                 bound = tex;
+                boundMaterial = material;
             }
 
             if ( Engine::GAPI->GetRendererState().RendererSettings.DrawWorldMesh > 2 ) {
@@ -5640,6 +5652,16 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
             }
         }
         BindMaterialFx( nullptr );
+    }
+
+    PShaderID activeBasePS;
+    if ( !ShaderManager->GetBasePShaderID( ActivePS, activeBasePS ) ) {
+        SetActivePixelShader( defaultShader );
+        ActivePS->Apply();
+    }
+    if ( ActiveVS != ShaderManager->GetVShader( VShaderID::VS_ExPacked ) ) {
+        SetActiveVertexShader( VShaderID::VS_ExPacked );
+        ActiveVS->Apply();
     }
 
     DrawVegetationGeometryPass(Engine::GAPI->GetVegetationBoxes());
@@ -7299,6 +7321,7 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
             zCTexture* lastTex = nullptr;
             ID3D11ShaderResourceView* lastNrmTex = nullptr;
             ID3D11ShaderResourceView* lastFxTex = nullptr;
+            zCMaterial* lastMaterial = nullptr;
             MeshVisualInfo* lastWindVisual = nullptr;
 
             const auto sceneIsWet = Engine::GAPI->GetSceneWetness() > 1e-6;
@@ -7441,7 +7464,8 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                         }
                         if ( lastTex != tx
                             || lastNrmTex != srv[1]
-                            || lastFxTex != srv[2] ) {
+                            || lastFxTex != srv[2]
+                            || lastMaterial != meshKey.Material ) {
 
                             lastTex = tx;
                             lastNrmTex = srv[1];
@@ -7450,17 +7474,24 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                             if ( wantShader ) {
                                 GetContext()->PSSetShaderResources( 0, isZPrepass ? 1 : 3, srv );
 
-                                if ( BindShaderForTexture( tx,
+                                const bool shaderChanged = BindShaderForTexture( tx,
                                     tx->HasAlphaChannel()
                                     || meshKey.Material->HasAlphaTest()
                                     , meshKey.Material->GetAlphaFunc(),
-                                    meshKey.Info->MaterialType ) ) {
-                                    
+                                    meshKey.Info->MaterialType );
+                                const bool customShaderChanged = !isZPrepass && ApplyCustomMaterial(
+                                    meshKey.Material, VShaderID::VS_ExInstancedObj );
+                                if ( shaderChanged || customShaderChanged ) {
                                     PsSimpleFFdata ffdata = { };
                                     ffdata.textureFactor = float4( 1.0f, 1.0f, 1.0f, 1.0f );
                                     ActivePS->UpdateBuffer("cbFFData", &ffdata, sizeof(ffdata));
+                                    ActivePS->UpdateBuffer( "FFPipelineConstantBuffer", &Engine::GAPI->GetRendererState().GraphicsState,
+                                        sizeof( Engine::GAPI->GetRendererState().GraphicsState ) );
+                                    if ( GSky* sky = Engine::GAPI->GetSky() )
+                                        ActivePS->UpdateBuffer( "Atmosphere", &sky->GetAtmosphereCB(), sizeof( sky->GetAtmosphereCB() ) );
                                 }
                             }
+                            lastMaterial = meshKey.Material;
                         }
                         if ( info && !info->IsSame( m_LastMaterialInfo ) ) {
                             auto matAllocation = PerObjectMaterialInfoPooledBuffer->Allocate( &info->buffer, sizeof( info->buffer ) );
@@ -7724,6 +7755,7 @@ void D3D11GraphicsEngine::DrawAlphaVobRun( std::span<const TransparentItem> item
 
             // ZenGin's blend alpha is the material color alpha (times texture alpha), never the vertex color.
             if ( mk.Material != lastMaterial ) {
+                ApplyCustomMaterial( mk.Material, VShaderID::VS_ExInstancedObj, PShaderID::PS_Simple_FF );
                 PsSimpleFFdata ffdata = {};
                 ffdata.textureFactor = float4( 1.0f, 1.0f, 1.0f,
                     zColor( mk.Material->GetColor() ).bgra.alpha * (1.0f / 255.0f) );
@@ -8236,6 +8268,11 @@ XRESULT D3D11GraphicsEngine::OnKeyDown( unsigned int key ) {
         break;
 #endif
 
+    case VK_DECIMAL:
+        Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Reloading CustomMaterials.json..." );
+        ShaderManager->ReloadCustomMaterials();
+        break;
+
     case VK_NUMPAD7:
         if ( Engine::GAPI->GetRendererState().RendererSettings.AllowNumpadKeys ) {
             SaveScreenshotNextFrame = true;
@@ -8613,6 +8650,17 @@ void D3D11GraphicsEngine::GetBackbufferData( bool thumbnail, byte** data, INT2& 
     *data = d;
 }
 
+bool D3D11GraphicsEngine::ApplyCustomMaterial( zCMaterial* material, VShaderID baseVS ) {
+    PShaderID basePS;
+    if ( !ShaderManager->GetBasePShaderID( ActivePS, basePS ) ) return false;
+    return ApplyCustomMaterial( material, baseVS, basePS );
+}
+
+bool D3D11GraphicsEngine::ApplyCustomMaterial( zCMaterial* material, VShaderID baseVS, PShaderID basePS ) {
+    const std::string_view materialName = material ? material->GetNameView() : std::string_view{};
+    return ShaderManager->ApplyCustomMaterial( materialName, baseVS, basePS, ActiveVS, ActivePS );
+}
+
 /* Binds the right shader for the given texture */ 
 bool D3D11GraphicsEngine::BindShaderForTexture( zCTexture* texture,
     bool forceAlphaTest,
@@ -8983,23 +9031,23 @@ bool D3D11GraphicsEngine::BindClusteredLightingToPixelShader() {
         nullptr,
         nullptr,
     };
-    GetContext()->PSSetShaderResources( 8, 4, lightSRVs );
-    // Overlay tier at t14, core tier at t15; either may be null - a light only ever carries the half of
+    GetContext()->PSSetShaderResources( 22, 4, lightSRVs );
+    // Overlay tier at t28, core tier at t29; either may be null - a light only ever carries the half of
     // its ShadowCubeIndex whose array exists.
     ID3D11ShaderResourceView* dynCubeSRV = tiledDeferred->IsDynShadowArrayCreated()
         ? tiledDeferred->GetShadowDynCubeArraySRV() : nullptr;
-    GetContext()->PSSetShaderResources( 14, 1, &dynCubeSRV );
+    GetContext()->PSSetShaderResources( 28, 1, &dynCubeSRV );
     ID3D11ShaderResourceView* staticCubeSRV = tiledDeferred->IsStaticShadowArrayCreated()
         ? tiledDeferred->GetShadowStaticCubeArraySRV() : nullptr;
-    GetContext()->PSSetShaderResources( 15, 1, &staticCubeSRV );
+    GetContext()->PSSetShaderResources( 29, 1, &staticCubeSRV );
     return true;
 }
 
 void D3D11GraphicsEngine::UnbindClusteredLightingFromPixelShader() {
     GetContext()->PSSetShaderResources( 3, 1, s_nullSRVs );
     GetContext()->PSSetShaderResources( 6, 1, s_nullSRVs );
-    GetContext()->PSSetShaderResources( 8, 4, s_nullSRVs );
-    GetContext()->PSSetShaderResources( 14, 2, s_nullSRVs ); // dynamic + static-only shadow cubes
+    GetContext()->PSSetShaderResources( 22, 4, s_nullSRVs );
+    GetContext()->PSSetShaderResources( 28, 2, s_nullSRVs ); // dynamic + static-only shadow cubes
 }
 
 /** One run of quad marks (blood, spell ground marks). Replaces the old DrawQuadMarks/DrawMQuadMarks

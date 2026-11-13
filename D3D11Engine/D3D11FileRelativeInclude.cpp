@@ -17,6 +17,11 @@ HRESULT __stdcall D3D11FileRelativeInclude::Open( D3D_INCLUDE_TYPE includeType, 
     }
 
     std::filesystem::path requested = std::filesystem::path( pFileName );
+    if ( requested == "CUSTOM_PS" ) {
+        if ( CustomIncludeFile.empty() )
+            return HRESULT_FROM_WIN32( ERROR_FILE_NOT_FOUND );
+        requested = CustomIncludeFile;
+    }
 
     // Resolve strategy:
     // 1) If requested is absolute -> use it
