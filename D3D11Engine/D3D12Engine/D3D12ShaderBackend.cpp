@@ -1,6 +1,6 @@
 #include "../pch.h"
 #include "D3D12ShaderBackend.h"
-#include <dxcapi.h>
+#include "../include/dxc/dxcapi.h" // newer DXC API than the old Windows SDK 10.0.19041 header
 #include <d3d12shader.h>
 #include <d3dcompiler.h>   // D3DCreateBlob, for handing a cached DXIL blob back as an ID3DBlob
 #include <wrl/client.h>
