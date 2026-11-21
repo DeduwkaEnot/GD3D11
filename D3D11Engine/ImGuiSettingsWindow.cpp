@@ -370,7 +370,8 @@ void RenderGraphicsTab( GothicRendererSettings& settings, ShaderCategory& shader
 
     // Slider over the power-of-two steps; stored as the max anisotropy itself (1 = off).
     static constexpr const char* anisoLabels[] = { "Off (trilinear)", "2x", "4x", "8x", "16x" };
-    int anisoStep = std::clamp( std::bit_width( static_cast<unsigned>( std::max( 1, settings.AnisotropicFiltering ) ) ) - 1, 0, 4 );
+    // VS2019's std::bit_width returns the unsigned argument type instead of int.
+    int anisoStep = std::clamp( static_cast<int>( std::bit_width( static_cast<unsigned>( std::max( 1, settings.AnisotropicFiltering ) ) ) ) - 1, 0, 4 );
     if ( SliderIntRow( "Anisotropic Filtering", "##AnisotropicFiltering", &anisoStep, 0, 4, anisoLabels[anisoStep],
         "Sharpens textures seen at grazing angles (ground, walls). Lower values save texture\n"
         "bandwidth, which helps integrated GPUs most." ) ) {

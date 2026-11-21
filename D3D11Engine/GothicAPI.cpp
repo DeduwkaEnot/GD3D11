@@ -5621,7 +5621,7 @@ MaterialInfo* GothicAPI::GetMaterialInfoFrom(void* any, std::string_view materia
     auto info = std::make_unique<MaterialInfo>();
     if ( any ) {
         info->LoadFromFile( materialName );
-        if ( materialName.contains( "FULLALPHA" ) ) {
+        if ( materialName.find( "FULLALPHA" ) != std::string_view::npos ) {
             info->MaterialType = MaterialInfo::MT_FullAlpha;
         }
     }
@@ -5633,7 +5633,7 @@ MaterialInfo* GothicAPI::GetMaterialInfoFrom(void* any, std::string_view materia
     
 MaterialInfo* GothicAPI::GetMaterialInfoFrom( zCMaterial* mat ) {
     const auto name = mat->GetNameView();
-    if (!name.empty() && !name.contains( ':' )) {
+    if (!name.empty() && name.find( ':' ) == std::string_view::npos) {
         // colons are mosly used for poly <-> sector <-> texture mapping
         // such as S:ADANOS013_NW_PATHWAY_04
         // as such, we should not use the original name, but fall back to the texture

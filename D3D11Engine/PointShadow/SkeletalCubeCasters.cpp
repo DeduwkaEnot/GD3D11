@@ -44,9 +44,9 @@ namespace {
     bool IsHandNode( zCModelNodeInst* node ) {
         std::string_view nodeName = node->ProtoNode->NodeName.ToView();
 #ifdef BUILD_GOTHIC_2_6_fix
-        return nodeName.contains( "HAND" ) || (*reinterpret_cast<BYTE*>(0x57A694) == 0x90 && nodeName.contains( "ARM" ));
+        return nodeName.find( "HAND" ) != std::string_view::npos || (*reinterpret_cast<BYTE*>(0x57A694) == 0x90 && nodeName.find( "ARM" ) != std::string_view::npos);
 #else
-        return nodeName.contains( "HAND" );
+        return nodeName.find( "HAND" ) != std::string_view::npos;
 #endif
     }
 

@@ -3355,9 +3355,9 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
                 if ( handsOnly ) {
                     std::string_view NodeName = node->ProtoNode->NodeName.ToView();
 #ifdef BUILD_GOTHIC_2_6_fix
-                    if ( !NodeName.contains( "HAND" ) && (*reinterpret_cast<BYTE*>(0x57A694) != 0x90 || !NodeName.contains( "ARM" ) ) ) {
+                    if ( NodeName.find( "HAND" ) == std::string_view::npos && (*reinterpret_cast<BYTE*>(0x57A694) != 0x90 || NodeName.find( "ARM" ) == std::string_view::npos ) ) {
 #else
-                    if ( !NodeName.contains( "HAND" ) ) {
+                    if ( NodeName.find( "HAND" ) == std::string_view::npos ) {
 #endif
                         continue;
                     }

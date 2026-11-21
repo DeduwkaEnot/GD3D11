@@ -5462,9 +5462,9 @@ void D3D12GraphicsEngine::PrepareFrameSkeletals( std::vector<SkeletalVobInfo*>& 
                 if ( rawHandsOnly ) {
                     std::string_view nodeName = node->ProtoNode ? node->ProtoNode->NodeName.ToView() : std::string_view();
 #ifdef BUILD_GOTHIC_2_6_fix
-                    if ( !nodeName.contains( "HAND" ) && (*reinterpret_cast<BYTE*>( 0x57A694 ) != 0x90 || !nodeName.contains( "ARM" )) ) {
+                    if ( nodeName.find( "HAND" ) == std::string_view::npos && (*reinterpret_cast<BYTE*>( 0x57A694 ) != 0x90 || nodeName.find( "ARM" ) == std::string_view::npos ) ) {
 #else
-                    if ( !nodeName.contains( "HAND" ) ) {
+                    if ( nodeName.find( "HAND" ) == std::string_view::npos ) {
 #endif
                         continue;
                     }

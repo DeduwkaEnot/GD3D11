@@ -35,6 +35,7 @@
 #include <map>
 #include <span>
 #include <array>
+#include "Cpp23Compat.h"
 #include <mmsystem.h>
 #include <set>
 #include <signal.h>
