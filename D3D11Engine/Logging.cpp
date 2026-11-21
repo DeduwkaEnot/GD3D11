@@ -4,7 +4,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
-#include <print>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -138,8 +137,8 @@ namespace Logging {
             only ever touch Buffers[Active], and the next swap needs FileMutex too. */
         void WriteRetired( State& state, std::vector<char>* retired, uint32_t dropped ) {
             if ( FILE* f = fopen( LogFilePath().c_str(), "a" ) ) {
-                if ( dropped ) std::print( f, "[logging] dropped {} message(s): in-memory queue full\n", dropped );
-                // The bulk is already formatted; fwrite it instead of letting std::print copy a megabyte.
+                if ( dropped ) fprintf( f, "[logging] dropped %u message(s): in-memory queue full\n", dropped );
+                // The bulk is already formatted; fwrite it instead of formatting a megabyte again.
                 if ( !retired->empty() ) fwrite( retired->data(), 1, retired->size(), f );
                 fclose( f );
             }
@@ -175,7 +174,7 @@ namespace Logging {
 
             if ( !state.FallbackReported.exchange( true ) ) {
                 if ( FILE* f = fopen( LogFilePath().c_str(), "a" ) ) {
-                    std::print( f, "[logging] worker thread {}; thread {} is flushing the queue itself\n",
+                    fprintf( f, "[logging] worker thread %s; thread %lu is flushing the queue itself\n",
                         state.WorkerStarted ? "stalled" : "never started", GetCurrentThreadId() );
                     fclose( f );
                 }
