@@ -17,13 +17,34 @@ namespace Logging {
     enum class Level : uint8_t { Debug = 0, Info, Warn, Error, Off };
 
     namespace Detail {
+
+#if defined(_MSC_VER) && _MSC_VER < 1936
+        /** VS2019's <format> predates P2508R1: it has the internal, compile-time-checked
+            std::_Fmt_string but no public std::format_string. Wrap it to offer the only
+            operation Logging needs, .get(). */
+        template<class... Args>
+        struct FormatString {
+            std::string_view Text;
+
+            template<class T> requires std::convertible_to<const T&, std::string_view>
+            consteval FormatString( const T& fmt ) : Text( fmt ) {
+                [[maybe_unused]] std::_Fmt_string<Args...> checked{ fmt };
+            }
+
+            constexpr std::string_view get() const noexcept { return Text; }
+        };
+#else
+        template<class... Args>
+        using FormatString = std::format_string<Args...>;
+#endif
+
         extern std::atomic<Level> MinLevel;
 
         /** Carries the call site alongside the format string, so I/D/W/E can stay variadic
             function templates instead of macros. */
         template<class... Args>
         struct FormatSite {
-            std::format_string<Args...> Fmt;
+            FormatString<Args...> Fmt;
             std::source_location Where;
 
             template<class T> requires std::convertible_to<const T&, std::string_view>
@@ -99,7 +120,7 @@ namespace Logging {
 
     /** Warn attributed to an explicit call site, for helpers that forward their caller's location. */
     template<class... Args>
-    void WrnAt( const std::source_location& where, std::format_string<typename Detail::FmtArg<Args>::type...> fmt, Args&&... args ) {
+    void WrnAt( const std::source_location& where, Detail::FormatString<typename Detail::FmtArg<Args>::type...> fmt, Args&&... args ) {
         if ( !IsEnabled( Level::Warn ) ) return;
         Detail::WriteArgs( Level::Warn, where, fmt.get(), Detail::AsFmtArg( args )... );
     }
