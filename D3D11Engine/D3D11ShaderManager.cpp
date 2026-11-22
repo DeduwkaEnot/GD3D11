@@ -719,6 +719,9 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
     }
 
     LoadCustomMaterialTextures( *material );
+    ID3D11SamplerState* defaultSampler = engine->GetDefaultSamplerState();
+    engine->GetContext()->PSSetSamplers( 0, 1, &defaultSampler );
+
     ID3D11ShaderResourceView* resources[10] = {};
     for ( size_t i = 0; i < material->textures.size(); ++i ) {
         if ( material->textures[i] )
