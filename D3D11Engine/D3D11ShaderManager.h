@@ -18,6 +18,7 @@ struct CustomMaterialRuntime {
     CustomMaterialDefinition definition;
     std::vector<std::shared_ptr<D3D11Texture>> textures;
     bool texturesLoaded = false;
+    bool activationLogged = false;
 };
 
 class D3D11ShaderManager {

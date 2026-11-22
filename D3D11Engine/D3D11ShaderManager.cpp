@@ -719,6 +719,16 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
     }
 
     LoadCustomMaterialTextures( *material );
+    if ( !material->activationLogged ) {
+        size_t loadedTextureCount = 0;
+        for ( const auto& texture : material->textures ) {
+            if ( texture ) ++loadedTextureCount;
+        }
+        Logging::Inf( "Custom material '{}' active: VS '{}', PS '{}', base pixel shader {}, textures {}/{} loaded.",
+            material->definition.name, material->definition.vertexShader, material->definition.pixelShader,
+            static_cast<size_t>( basePS ), loadedTextureCount, material->definition.textures.size() );
+        material->activationLogged = true;
+    }
     ID3D11SamplerState* defaultSampler = engine->GetDefaultSamplerState();
     engine->GetContext()->PSSetSamplers( 0, 1, &defaultSampler );
 
