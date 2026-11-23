@@ -5619,6 +5619,15 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                 // Get the right shader for it
                 const bool shaderChanged = BindShaderForTexture( tex, false, zMAT_ALPHA_FUNC_MAT_DEFAULT );
                 const bool customShaderChanged = ApplyCustomMaterial( material, VShaderID::VS_ExPacked );
+                static bool customWorldGeometryStageLogged = false;
+                if ( !customWorldGeometryStageLogged &&
+                    ActiveVS != ShaderManager->GetVShader( VShaderID::VS_ExPacked ) ) {
+                    Microsoft::WRL::ComPtr<ID3D11GeometryShader> geometryShader;
+                    GetContext()->GSGetShader( geometryShader.GetAddressOf(), nullptr, nullptr );
+                    Logging::Inf( "Custom world material '{}' draw has a geometry shader {}.",
+                        material->GetNameView(), geometryShader ? "bound" : "no geometry shader" );
+                    customWorldGeometryStageLogged = true;
+                }
                 if ( shaderChanged || customShaderChanged ) {
                     updatePSBuffers();
                 }

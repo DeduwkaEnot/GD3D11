@@ -35,7 +35,7 @@ XRESULT D3D11PShader::LoadShader( const ShaderInfo& si, const std::vector<D3D_SH
     this->filePath = filePath;
 #endif
 
-    if ( ReflectShaderResources( psBlob.Get() ) != XR_SUCCESS ) {
+    if ( ReflectShaderResources( psBlob.Get(), si.customIncludeFile.empty() ? nullptr : si.name.c_str() ) != XR_SUCCESS ) {
         return XR_FAILED;
     }
     

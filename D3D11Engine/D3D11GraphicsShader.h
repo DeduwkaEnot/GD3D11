@@ -41,7 +41,7 @@ protected:
     // Indexed by HLSL register (bN), not by cbIndex.
     std::array<byte, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> ConstantBufferIndexBySlot;
 
-    virtual HRESULT ReflectShaderResources( ID3DBlob* shaderBlob );
+    virtual HRESULT ReflectShaderResources( ID3DBlob* shaderBlob, const char* signatureName = nullptr );
     virtual void OnReflectShader( ID3DBlob* blob, ID3D11ShaderReflection* pReflection,  const D3D11_SHADER_DESC& shaderDesc );
     virtual void OnReflectShaderResource( ID3D11ShaderReflection* pReflection, const D3D11_SHADER_DESC& shaderDesc, const D3D11_SHADER_INPUT_BIND_DESC& resourceDesc );
 };

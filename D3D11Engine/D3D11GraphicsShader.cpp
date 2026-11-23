@@ -25,7 +25,7 @@ int32_t D3D11GraphicsShader::GetInputIndex( StringID name )
     return -1;
 }
 
-HRESULT D3D11GraphicsShader::ReflectShaderResources( ID3DBlob* shaderBlob ) {
+HRESULT D3D11GraphicsShader::ReflectShaderResources( ID3DBlob* shaderBlob, const char* signatureName ) {
     Microsoft::WRL::ComPtr<ID3D11ShaderReflection> pReflection;
     HRESULT hr = D3DReflect(
         shaderBlob->GetBufferPointer(),
@@ -36,6 +36,25 @@ HRESULT D3D11GraphicsShader::ReflectShaderResources( ID3DBlob* shaderBlob ) {
     if ( SUCCEEDED( hr ) ) {
         D3D11_SHADER_DESC shaderDesc;
         pReflection->GetDesc( &shaderDesc );
+
+        if ( signatureName ) {
+            for ( UINT i = 0; i < shaderDesc.InputParameters; ++i ) {
+                D3D11_SIGNATURE_PARAMETER_DESC parameterDesc{};
+                if ( SUCCEEDED( pReflection->GetInputParameterDesc( i, &parameterDesc ) ) ) {
+                    Logging::Inf( "Custom shader '{}' signature input {}{}: register {}, mask {}.",
+                        signatureName, parameterDesc.SemanticName, parameterDesc.SemanticIndex,
+                        parameterDesc.Register, parameterDesc.Mask );
+                }
+            }
+            for ( UINT i = 0; i < shaderDesc.OutputParameters; ++i ) {
+                D3D11_SIGNATURE_PARAMETER_DESC parameterDesc{};
+                if ( SUCCEEDED( pReflection->GetOutputParameterDesc( i, &parameterDesc ) ) ) {
+                    Logging::Inf( "Custom shader '{}' signature output {}{}: register {}, mask {}.",
+                        signatureName, parameterDesc.SemanticName, parameterDesc.SemanticIndex,
+                        parameterDesc.Register, parameterDesc.Mask );
+                }
+            }
+        }
 
         OnReflectShader(shaderBlob, pReflection.Get(), shaderDesc);
     }
