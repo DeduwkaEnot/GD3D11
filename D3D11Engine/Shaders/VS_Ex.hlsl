@@ -64,15 +64,16 @@ struct VS_OUTPUT
 #if CUSTOM_MATERIAL_SHADER
 	float4 vCurrClipPos     : TEXCOORD10;
 	float4 vPrevClipPos     : TEXCOORD11;
-	float4 vFarField		: TEXCOORD12;
-	CUSTOM_VS_OUTPUT
 #else
 	float4 vCurrClipPos     : TEXCOORD6;
 	float4 vPrevClipPos     : TEXCOORD7;
 #endif
 	float4 vTangent			: TEXCOORD3;   // no precomputed tangent here -> zero (PS falls back to ddx/ddy)
 	float4 vPosition		: SV_POSITION;
-#if !CUSTOM_MATERIAL_SHADER
+#if CUSTOM_MATERIAL_SHADER
+	CUSTOM_VS_OUTPUT
+	float4 vFarField		: TEXCOORD12;
+#else
 	float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
 #endif
 };

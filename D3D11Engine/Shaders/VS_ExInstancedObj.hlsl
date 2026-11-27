@@ -107,8 +107,8 @@ struct VS_OUTPUT
 
     float4 vPosition        : SV_POSITION;
 #if CUSTOM_MATERIAL_SHADER
-    float4 vFarField        : TEXCOORD12;
     CUSTOM_VS_OUTPUT
+    float4 vFarField        : TEXCOORD12;
 #else
     float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
 #endif
