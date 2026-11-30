@@ -5620,7 +5620,8 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                 const bool shaderChanged = BindShaderForTexture( tex, false, zMAT_ALPHA_FUNC_MAT_DEFAULT );
                 const bool customShaderChanged = ApplyCustomMaterial( material, VShaderID::VS_ExPacked );
                 static bool customWorldGeometryStageLogged = false;
-                if ( !customWorldGeometryStageLogged &&
+                if ( Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog &&
+                    !customWorldGeometryStageLogged &&
                     ActiveVS != ShaderManager->GetVShader( VShaderID::VS_ExPacked ) ) {
                     Microsoft::WRL::ComPtr<ID3D11GeometryShader> geometryShader;
                     GetContext()->GSGetShader( geometryShader.GetAddressOf(), nullptr, nullptr );

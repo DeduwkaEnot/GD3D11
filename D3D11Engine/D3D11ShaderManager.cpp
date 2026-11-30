@@ -719,7 +719,7 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
     }
 
     LoadCustomMaterialTextures( *material );
-    if ( !material->activationLogged ) {
+    if ( !material->activationLogged && Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog ) {
         size_t loadedTextureCount = 0;
         for ( const auto& texture : material->textures ) {
             if ( texture ) ++loadedTextureCount;

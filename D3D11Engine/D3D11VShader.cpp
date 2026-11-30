@@ -290,7 +290,9 @@ XRESULT D3D11VShader::LoadShader( const ShaderInfo& si, const std::vector<D3D_SH
     this->filePath = filePath;
 #endif
 
-    if ( ReflectShaderResources( vsBlob.Get(), si.customIncludeFile.empty() ? nullptr : si.name.c_str() ) != XR_SUCCESS ) {
+    const char* signatureName = Engine::GAPI->GetRendererState().RendererSettings.EnableDebugLog &&
+        !si.customIncludeFile.empty() ? si.name.c_str() : nullptr;
+    if ( ReflectShaderResources( vsBlob.Get(), signatureName ) != XR_SUCCESS ) {
         return XR_FAILED;
     }
     
