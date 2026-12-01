@@ -151,7 +151,9 @@ FORWARD_PLUS_PS_OUTPUT PSMain( PS_INPUT Input )
 	#ifdef CUSTOM_COLOR
 	CUSTOM_COLOR
 	#endif
+	#if !CUSTOM_MATERIAL_SHADER
 	color.rgb = ApplyDetailTexture(color.rgb, Input.vTexcoord);
+	#endif
 
 #if NORMALMAPPING == 1
 	float3 nrm = perturb_normal(Input.vNormalVS, Input.vViewPosition, Input.vTangent, TX_Texture1, Input.vTexcoord, SS_Linear, MI_NormalmapStrength);
@@ -228,7 +230,9 @@ FORWARD_PLUS_PS_OUTPUT PSMain( PS_INPUT Input )
 		litPixel += FP_ComputePointLighting(wsPosition, vsPosition, nrm, color.rgb, specIntensity, specPower, Input.vPosition.xy, farFieldWeight);
 	}
 	litPixel += color.rgb * Input.vFarField.rgb * farFieldWeight;
+	#if !CUSTOM_MATERIAL_SHADER
 	litPixel = ApplyEnvMap(litPixel, nrm, vsPosition, vertLighting);
+	#endif
 
 	float focusBrightness = 1.0f + step(1.5f, Input.vDiffuse.w);
 #if ALPHATEST == 1
@@ -294,9 +298,11 @@ DEFERRED_PS_OUTPUT PSMain( PS_INPUT Input ) : SV_TARGET
 	fx = 1.0f;
 #endif
 	
+	#if !CUSTOM_MATERIAL_SHADER
 	color.rgb = ApplyDetailTexture(color.rgb, Input.vTexcoord);
 	// The G-buffer has no room for an unlit term, so the env stage joins the albedo and gets lit with it.
 	color.rgb = ApplyEnvMap(color.rgb, nrm, Input.vViewPosition, Input.vDiffuse.y);
+	#endif
 	output.vDiffuse = float4(color.rgb, Input.vDiffuse.y);
 	output.vFarField = Input.vFarField;
 	//output.vDiffuse = float4(Input.vTexcoord2, 0, 1);
