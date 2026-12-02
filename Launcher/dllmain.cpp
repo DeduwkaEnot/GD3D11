@@ -329,6 +329,7 @@ BOOL APIENTRY DllMain( HINSTANCE hInst, DWORD reason, LPVOID ) {
         bool showLoadingInfo = true;
         auto it = dllBinFiles.find( foundExecutable );
         if ( it != dllBinFiles.end() ) {
+#if 0
             if ( haveAVX2 && !ddraw.dll ) {
                 dllPath = std::string( executablePath ) + it->second + "_avx2.dll";
                 ddraw.dll = LoadLibraryA( dllPath.c_str() );
@@ -337,6 +338,7 @@ BOOL APIENTRY DllMain( HINSTANCE hInst, DWORD reason, LPVOID ) {
                 dllPath = std::string( executablePath ) + it->second + "_avx.dll";
                 ddraw.dll = LoadLibraryA( dllPath.c_str() );
             }
+#endif
             if ( !ddraw.dll ) {
                 dllPath = std::string( executablePath ) + it->second + ".dll";
                 ddraw.dll = LoadLibraryA( dllPath.c_str() );
