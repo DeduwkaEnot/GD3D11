@@ -8268,6 +8268,11 @@ void D3D11GraphicsEngine::RenderSkyVelocity( RenderToTextureBuffer* velocityBuff
         oldRTVs[0].GetAddressOf(), oldDSV.Get() );
 }
 
+// temp
+#ifdef PUBLIC_RELEASE
+#undef PUBLIC_RELEASE
+#endif
+
 /** Called when a key got pressed */
 XRESULT D3D11GraphicsEngine::OnKeyDown( unsigned int key ) {
     switch ( key ) {
@@ -8276,12 +8281,12 @@ XRESULT D3D11GraphicsEngine::OnKeyDown( unsigned int key ) {
         Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Reloading shaders..." );
         ReloadShaders();
         break;
-#endif
 
     case VK_DECIMAL:
         Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Reloading CustomMaterials.json..." );
         ShaderManager->ReloadCustomMaterials();
         break;
+#endif
 
     case VK_NUMPAD7:
         if ( Engine::GAPI->GetRendererState().RendererSettings.AllowNumpadKeys ) {
