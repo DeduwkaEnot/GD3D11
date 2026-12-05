@@ -1031,7 +1031,7 @@ void D3D12GraphicsEngine::RecordFsr1Late( D3D12RenderGraph& graph ) {
     // 2. SMAA at render resolution: [0] -> [1].
     if ( WillRunSMAA() ) {
         AddSmaaPasses( graph, m_Resolution,
-            [this, smaaRan]( D3D12CmdList& cmdList ) {
+            [this, smaaRan, kLdrRead]( D3D12CmdList& cmdList ) {
                 Fsr1LateTargets& t = *m_Fsr1LateTargets;
                 DisplayChainStep step;
                 step.SrcSrvSlot = t.InSrvSlot[0];
@@ -1041,7 +1041,7 @@ void D3D12GraphicsEngine::RecordFsr1Late( D3D12RenderGraph& graph ) {
                 *smaaRan = true;
                 return step;
             },
-            [this]( D3D12CmdList& cmdList ) {
+            [this, kLdrRead]( D3D12CmdList& cmdList ) {
                 cmdList.TransitionBarrier( m_Fsr1LateTargets->In[0].Get(), kLdrRead, D3D12_RESOURCE_STATE_RENDER_TARGET );
             } );
     }
