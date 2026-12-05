@@ -5,6 +5,7 @@
 #include "../StaticLightFarField.h"
 #include "D3D12GraphicsEngine.h"
 #include "D3D12VobArena.h"
+#include "D3D12GpuTimers.h"
 #include "../Engine.h"
 #include "../GothicAPI.h"
 #include "../MaterialFx.h"
@@ -70,6 +71,8 @@ namespace {
 struct D3D12GpuScene::VobSlotMap {
     gtl::flat_hash_map<const zCVob*, uint32_t> Map;
     gtl::flat_hash_map<const zCVob*, uint32_t> Mobs;   // -> m_Mobs
+    gtl::flat_hash_map<const MeshVisualInfo*, uint32_t> Visuals;   // Info -> m_Visuals index, for ForgetVisual
+    size_t Detached = 0;   // ForgetVisual hits since the last Reset (logged there)
 };
 
 D3D12GpuScene::D3D12GpuScene( D3D12GraphicsEngine& engine ) : m_E( engine ), m_VobSlot( std::make_unique<VobSlotMap>() ) {}
@@ -78,6 +81,12 @@ D3D12GpuScene::~D3D12GpuScene() = default;
 
 
 void D3D12GpuScene::Reset() {
+    ApplyDestroyedVisuals();   // only to count them: the table goes away below
+    if ( m_VobSlot->Detached ) {
+        Logging::Inf( "D3D12GpuScene: {} visual(s) were destroyed while in the table; detached before any further read",
+            m_VobSlot->Detached );
+        m_VobSlot->Detached = 0;
+    }
     // The MOBs go back to the CPU path, and their node meshes back to the registry.
     for ( const Mob& mob : m_Mobs ) if ( mob.Info ) mob.Info->InGpuScene = false;
     for ( const Visual& v : m_Visuals ) if ( v.Mob && v.Info ) s_SharedVisualRegistry->Release( v.Info );
@@ -107,6 +116,7 @@ void D3D12GpuScene::Reset() {
     m_CasterRefreshCursor = 0;
     m_MorphSlots.clear();
     m_VobSlot->Map.clear();
+    m_VobSlot->Visuals.clear();
     m_FlagCursor = 0;
     m_TemplatesGrew = false;
     for ( UINT i = 0; i < kFrames; ++i ) m_ReadbackVisuals[i] = 0;
@@ -142,8 +152,10 @@ bool D3D12GpuScene::AnyAnimatedCasterIn( const Frustum& f ) const {
     for ( const uint32_t slot : m_MorphSlots ) {
         const VobInfo* vi = m_SlotVob[slot];
         if ( !vi || m_SlotState[slot] != kSlotLive ) continue;
-        auto* morph = reinterpret_cast<zCMorphMesh*>( m_Visuals[m_SlotVisual[slot]].Info->MorphMeshVisual );
-        if ( morph->GetNumAniChannels() > 0 && f.Intersects( vi->LastRenderBBox ) ) return true;
+        const MeshVisualInfo* info = m_Visuals[m_SlotVisual[slot]].Info;
+        if ( !info ) continue;   // destroyed (ForgetVisual)
+        auto* morph = reinterpret_cast<zCMorphMesh*>( info->MorphMeshVisual );
+        if ( morph && morph->GetNumAniChannels() > 0 && f.Intersects( vi->LastRenderBBox ) ) return true;
     }
     return false;
 }
@@ -214,6 +226,16 @@ bool D3D12GpuScene::OnVobLeft( const zCVob* vob, XMFLOAT4* bakedSphere ) {
 void D3D12GpuScene::OnSrvSlotFreed( UINT slot ) {
     std::lock_guard<std::mutex> lock( m_FreedMutex );
     if ( m_Built ) m_FreedSlots.push_back( slot );
+}
+
+
+void D3D12GpuScene::InvalidateMaterials() {
+    for ( uint32_t v = 0; v < VisualCount(); ++v ) {
+        Visual& vis = m_Visuals[v];
+        if ( vis.State != kVisualReady || vis.Queued ) continue;
+        vis.Queued = true;
+        m_BuildQueue.push_back( v );
+    }
 }
 
 
@@ -583,6 +605,9 @@ bool D3D12GpuScene::Build( Rhi::CmdList& cmd ) {
     }
     uint32_t base = 0;
     for ( Visual& v : m_Visuals ) { v.SlotBase = base; base += v.SlotCount; v.SlotCount = 0; }
+    m_VobSlot->Visuals.clear();
+    for ( uint32_t v = 0; v < VisualCount(); ++v )
+        if ( m_Visuals[v].Info ) m_VobSlot->Visuals[m_Visuals[v].Info] = v;
     m_FirstMobSlot = m_FirstMobVisual < VisualCount() ? m_Visuals[m_FirstMobVisual].SlotBase : base;
     m_SlotVob.assign( base, nullptr );
     m_SlotState.assign( base, kSlotLive );
@@ -758,7 +783,11 @@ void D3D12GpuScene::SnapshotMob( uint32_t m ) {
     for ( uint32_t i = 0; i < mob.SlotCount; ++i ) {
         const uint32_t slot = m_MobSlots[mob.SlotFirst + i];
         MobSlot& ms = m_MobSlotData[slot - m_FirstMobSlot];
-        if ( ms.Node >= bones.size() || nodes->Array[ms.Node]->NodeVisual != ms.NodeVisual ) {
+        // The snapshot's visual must still be the one its mesh was built from: a destroyed node visual has its
+        // info's Visual nulled (SharedVisualRegistry::Unregister), and a new one can reuse the address.
+        const MeshVisualInfo* partInfo = slot < m_SlotVisual.size() ? m_Visuals[m_SlotVisual[slot]].Info : nullptr;
+        if ( ms.Node >= bones.size() || nodes->Array[ms.Node]->NodeVisual != ms.NodeVisual
+            || !partInfo || partInfo->Visual != ms.NodeVisual ) {
             PinMob( m, true, true );   // its node meshes changed: the CPU path keeps it
             return;
         }
@@ -992,7 +1021,19 @@ m_TemplateCapacity = capacity;
 
     const UINT f = m_E.GetFrameIndex();
     uint8_t* const staging = m_StagingPtr[f];
-    UINT cursor = 0;
+    // BeginFrame and PrepareDraws both upload in the same frame, through the same staging slot. The copies only
+    // run when the GPU reaches them, so a second call that restarted at offset 0 overwrote the bytes the first
+    // call's copies were still going to read: records and instances landed with another visual's data (garbage
+    // InstanceBase/InstanceCount), and the next cull wrote out of bounds and hung the GPU. A burst of dirty
+    // visuals (a texture purge) in the frame a shader reload stalls is what made both calls carry data.
+    // Each call appends behind what this frame already staged.
+    const size_t frameNumber = Engine::GAPI->GetFrameNumber();
+    if ( m_StagingFrameIndex != f || m_StagingFrameNumber != frameNumber ) {
+        m_StagingFrameIndex = f;
+        m_StagingFrameNumber = frameNumber;
+        m_StagingCursor = 0;
+    }
+    UINT cursor = m_StagingCursor;
     bool table = false, records = false, templates = false;
     struct Copy { Rhi::Resource* Dst; UINT64 DstOffset; UINT SrcOffset; UINT Bytes; };
     static std::vector<Copy> copies;
@@ -1030,6 +1071,7 @@ m_TemplateCapacity = capacity;
         }
     }
     if ( copies.empty() ) return true;
+    m_StagingCursor = cursor;
 
     D3D12ResourceTransition pre[3], post[3];
     UINT nb = 0;
@@ -1048,13 +1090,77 @@ m_TemplateCapacity = capacity;
 }
 
 
+void D3D12GpuScene::ForgetVisual( const MeshVisualInfo* visual ) {
+    if ( !visual ) return;
+    if ( Engine::GAPI && GetCurrentThreadId() == Engine::GAPI->GetMainThreadID() ) {
+        DetachVisual( visual );
+        return;
+    }
+    std::lock_guard<std::mutex> lock( m_DestroyedMutex );
+    m_DestroyedVisuals.push_back( visual );
+}
+
+
+void D3D12GpuScene::ApplyDestroyedVisuals() {
+    std::vector<const MeshVisualInfo*> destroyed;
+    {
+        std::lock_guard<std::mutex> lock( m_DestroyedMutex );
+        if ( m_DestroyedVisuals.empty() ) return;
+        destroyed.swap( m_DestroyedVisuals );
+    }
+    for ( const MeshVisualInfo* visual : destroyed ) DetachVisual( visual );
+}
+
+
+void D3D12GpuScene::DetachVisual( const MeshVisualInfo* visual ) {
+    const auto it = m_VobSlot->Visuals.find( visual );
+    if ( it == m_VobSlot->Visuals.end() ) return;
+    const uint32_t v = it->second;
+    m_VobSlot->Visuals.erase( it );
+    if ( v >= m_Visuals.size() || m_Visuals[v].Info != visual ) return;
+    Visual& vis = m_Visuals[v];
+    // Its vobs are being orphaned (GothicAPI::OnVisualDeleted) and leave through OnVobLeft; until then nothing may
+    // draw or rebuild from it. kVisualCpu makes BuildTemplates and the caster refresh skip it, and its record drops
+    // to zero instances. The slots are left alone: their VobInfos have no visual for the CPU path either.
+    vis.Info = nullptr;
+    vis.State = kVisualCpu;
+    for ( uint32_t t = 0; t < vis.TemplateCapacity; ++t ) m_Templates[vis.TemplateBase + t].Flags = 0;
+    vis.TemplateUsed = 0;
+    vis.Split = false;
+    if ( v < m_RecordsCpu.size() ) WriteRecord( v );
+    ++m_VobSlot->Detached;
+}
+
+
 bool D3D12GpuScene::BeginFrame( Rhi::CmdList& cmd, const zCVob* focusVob, bool mobs ) {
+    ApplyDestroyedVisuals();
+    if ( m_VobSlot->Detached ) {
+        Logging::Inf( "D3D12GpuScene: {} visual(s) destroyed while in the table; detached before any further read",
+            m_VobSlot->Detached );
+        m_VobSlot->Detached = 0;
+    }
     const GothicRendererSettings& rs = Engine::GAPI->GetRendererState().RendererSettings;
     if ( m_Built && ( static_cast<int>( rs.WindQuality ) != m_BuiltWindQuality
         || ( m_E.m_VobLodDistance > 0.0f ) != m_BuiltLod || rs.SmallVobSize != m_BuiltSmallVobSize ) ) {
         Reset();   // baked into the instances, templates and records
     }
     ++m_Frame;
+    // -GPUTIMERS: how much of the scene's near geometry sits in sub-meshes big enough to split (CULLING_PLAN.md stage 5).
+    if ( m_E.m_GpuTimers && m_Built && ( m_Frame & 63u ) == 0u ) {
+        double all = 0.0, big = 0.0, bigTemplates = 0.0;
+        for ( const Visual& vis : m_Visuals ) {
+            if ( vis.State != kVisualReady ) continue;
+            for ( uint32_t t = 0; t < vis.TemplateUsed; ++t ) {
+                const Template& tp = m_Templates[vis.TemplateBase + t];
+                if ( ( tp.Flags & kTemplateCaster ) || tp.LodBucket != D3D12GraphicsEngine::kLodBucketNear ) continue;
+                const double tris = tp.IndexCount / 3.0 * vis.SlotCount;
+                all += tris;
+                if ( tp.IndexCount >= 1536u ) { big += tris; bigTemplates += 1.0; }
+            }
+        }
+        m_E.m_GpuTimers->Note( "scene big templates", bigTemplates );
+        m_E.m_GpuTimers->Note( "scene big tri %", all > 0.0 ? 100.0 * big / all : 0.0 );
+    }
     if ( !m_Built ) {
         if ( m_BuildFailed ) return false;
         if ( !Build( cmd ) ) {
@@ -1102,4 +1208,39 @@ void D3D12GpuScene::GatherMobInstances( uint32_t visual, const XMFLOAT3& center,
         vii.world = ms.World;
         vii.color = ms.Color;
     }
+}
+
+
+void D3D12GpuScene::SlotMobs( uint32_t visual, std::vector<MobSlotRef>& out ) const {
+    out.clear();
+    if ( visual >= m_Visuals.size() || !m_Visuals[visual].Mob ) return;
+    const Visual& vis = m_Visuals[visual];
+    for ( uint32_t slot = vis.SlotBase; slot < vis.SlotBase + vis.SlotCount; ++slot ) {
+        if ( slot < m_FirstMobSlot || m_SlotState[slot] != kSlotLive ) continue;
+        const MobSlot& ms = m_MobSlotData[slot - m_FirstMobSlot];
+        if ( ms.Mob < m_Mobs.size() && m_Mobs[ms.Mob].Info ) out.push_back( { m_Mobs[ms.Mob].Info, ms.World } );
+    }
+}
+
+void D3D12GpuScene::MobNodePositions( const SkeletalVobInfo* mob, std::vector<XMFLOAT3>& out ) const {
+    out.clear();
+    if ( !mob ) return;
+    for ( const Mob& m : m_Mobs ) {
+        if ( m.Info != mob ) continue;
+        for ( uint32_t i = m.SlotFirst; i < m.SlotFirst + m.SlotCount && i < m_MobSlots.size(); ++i ) {
+            const uint32_t slot = m_MobSlots[i];
+            if ( slot < m_FirstMobSlot || slot >= m_SlotState.size() || m_SlotState[slot] != kSlotLive ) continue;
+            const MobSlot& ms = m_MobSlotData[slot - m_FirstMobSlot];
+            out.push_back( XMFLOAT3( ms.World._14, ms.World._24, ms.World._34 ) );
+        }
+        return;
+    }
+}
+
+void D3D12GpuScene::SlotVobs( uint32_t visual, std::vector<VobInfo*>& out ) const {
+    out.clear();
+    if ( visual >= m_Visuals.size() ) return;
+    const Visual& v = m_Visuals[visual];
+    for ( uint32_t s = v.SlotBase; s < v.SlotBase + v.SlotCount && s < m_SlotVob.size(); ++s )
+        if ( m_SlotVob[s] && m_SlotState[s] == kSlotLive ) out.push_back( m_SlotVob[s] );
 }

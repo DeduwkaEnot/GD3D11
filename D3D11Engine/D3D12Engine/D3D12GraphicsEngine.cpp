@@ -1,6 +1,7 @@
 // D3D12GraphicsEngine — core: device/queues/swapchain/frame/present/uploads/resources.
 #include "../pch.h"
 #include "D3D12GraphicsEngine.h"
+#include "D3D12Fsr1Late.h"
 #include "D3D12LineRenderer.h"
 #include "D3D12Ocean.h"
 #include "D3D12VertexBuffer.h"
@@ -16,6 +17,7 @@
 #include "../WindAnimation.h"
 #include "../GMeshSimple.h"
 #include "../Toolbox.h"
+#include "../AutomationInput.h"
 #include <wincodec.h>
 
 #include "D3D12TracyDebug.h"
@@ -32,9 +34,16 @@ using Microsoft::WRL::ComPtr;
 #include "D3D12GpuScene.h"
 #include "D3D12GpuWorld.h"
 #include "D3D12HeapCheck.h"
+#include "D3D12GpuTimers.h"
 #include "../RHI/GpuDebug.h"
 #include "D3D12MeshArena.h"
 #include "D3D12RayTracing.h"
+#include "D3D12GeometryStreams.h"
+#include "D3D12VertexPullSelfTest.h"
+#include "D3D12VisPick.h"
+#include "D3D12VisOutline.h"
+#include "D3D12VisGBuffer.h"
+#include "D3D12VisResolve.h"
 #include "D3D12RenderGraph.h"
 #include "../WorldObjects.h"
 #include "../MorphGpu.h"
@@ -61,6 +70,12 @@ D3D12GraphicsEngine::D3D12GraphicsEngine( Rhi::Backend api ) : m_Api( api ), m_V
     m_AttachArena( std::make_unique<D3D12MeshArena>( static_cast<UINT>( sizeof( ExVertexStruct ) ),
         L"AttachmentVertexArena", L"AttachmentIndexArena", "Attachment mesh" ) ) {
     m_LineRenderer = std::make_unique<D3D12LineRenderer>();
+    m_GeometryStreams = std::make_unique<D3D12GeometryStreams>( *this );
+    m_VertexPullSelfTest = std::make_unique<D3D12VertexPullSelfTest>( *this );
+    m_VisPick = std::make_unique<D3D12VisPick>( *this );
+    m_VisOutline = std::make_unique<D3D12VisOutline>( *this );
+    m_VisGBuffer = std::make_unique<D3D12VisGBuffer>( *this );
+    m_VisResolve = std::make_unique<D3D12VisResolve>( *this );
     m_BackbufferResolution = m_NewResolution = Engine::GAPI->GetRendererState().RendererSettings.LoadedResolution;
     m_Resolution = ComputeRenderResolution( m_BackbufferResolution );
     m_AppliedResolutionScalePercent = Engine::GAPI->GetRendererState().RendererSettings.ResolutionScalePercent;
@@ -90,27 +105,45 @@ D3D12GraphicsEngine::D3D12GraphicsEngine( Rhi::Backend api ) : m_Api( api ), m_V
 void D3D12GraphicsEngine::OnInventoryVisualUsed( MeshVisualInfo* visual ) { m_VobArena->QueueVisual( visual ); }
 
 void D3D12GraphicsEngine::OnMeshInfoDestroyed( MeshInfo* mesh ) {
+    if ( m_VisPick ) m_VisPick->Invalidate();   // a pick recorded or resolved before may name this mesh
     m_VobArena->Forget( mesh );
     m_AttachArena->Forget( mesh->ArenaSlot );
     if ( m_RayTracing ) m_RayTracing->OnMeshInfoDestroyed( mesh );
 }
 
-void D3D12GraphicsEngine::OnSkeletalMeshInfoDestroyed( SkeletalMeshInfo* mesh ) { m_SkelArena->Forget( mesh->ArenaSlot ); }
+void D3D12GraphicsEngine::OnSkeletalMeshInfoDestroyed( SkeletalMeshInfo* mesh ) {
+    if ( m_VisPick ) m_VisPick->Invalidate();   // its materials may be a pick's
+    m_SkelArena->Forget( mesh->ArenaSlot );
+}
+
+void D3D12GraphicsEngine::OnMeshVisualInfoDestroyed( MeshVisualInfo* visual ) {
+    if ( m_VobArena ) m_VobArena->ForgetVisual( visual );
+    if ( m_GpuScene ) m_GpuScene->ForgetVisual( visual );
+    // The RT BLAS cache keys on the pointer too (thread safe: queued, applied at its next build).
+    if ( m_RayTracing ) m_RayTracing->OnMeshVisualInfoDestroyed( visual );
+    if ( m_VisPick ) m_VisPick->Invalidate();
+}
 
 D3D12GraphicsEngine::~D3D12GraphicsEngine() {
+    D3D12ShaderBackend::CancelPrecompile();   // join the shader workers before anything they could touch goes away
+    if ( m_PipelineBuildThread.joinable() ) m_PipelineBuildThread.join();
     // Pooled/transient render targets queue their releases, and both containers outlive the cleanup queue.
     m_TexturePool.Clear();
     m_AliasArena.Clear();
     if ( m_SwapChainReady ) {
         WaitForGpuIdle();
-        // Force-run all remaining cleanups — the GPU is idle, so every deferral has expired.
-        std::deque<PendingCleanupJob> jobs;
-        {
-            std::lock_guard<std::mutex> lock( m_CleanupMutex );
-            jobs.swap( m_PendingCleanupJobs );
-        }
-        for ( auto& pending : jobs ) {
-            if ( pending.Job ) pending.Job();
+        // Force-run all remaining cleanups — the GPU is idle, so every deferral has expired. Until empty: a job
+        // can queue its next step (QueueSrvResourceForRelease).
+        for ( ;; ) {
+            std::deque<PendingCleanupJob> jobs;
+            {
+                std::lock_guard<std::mutex> lock( m_CleanupMutex );
+                jobs.swap( m_PendingCleanupJobs );
+            }
+            if ( jobs.empty() ) break;
+            for ( auto& pending : jobs ) {
+                if ( pending.Job ) pending.Job();
+            }
         }
     }
     m_CleanupClosed = true;
@@ -141,6 +174,7 @@ XRESULT D3D12GraphicsEngine::Init() {
     m_DeviceCapabilities.MultiDrawIndirect = true;
     m_DeviceCapabilities.UAVOverlap = true;
     m_DeviceCapabilities.Native16BitTextures = true;
+    D3D12ShaderBackend::SetNative16Bit( caps.Native16BitShaderOps );
     m_DeviceCapabilities.LayeredRendering = caps.LayeredRendering;
     // Gated at adapter selection (DeviceSupportsBindless), so a device that got this far has it.
     m_DeviceCapabilities.BindlessResources = true;
@@ -148,7 +182,23 @@ XRESULT D3D12GraphicsEngine::Init() {
     m_DeviceCapabilities.TypedUAVLoadAdditionalFormats = caps.TypedUAVLoadAdditionalFormats;
     m_DeviceCapabilities.RayQuery = caps.RayQuery;
     m_DeviceCapabilities.TransientAliasing = caps.VendorId != 0x10DE;
+    m_DeviceCapabilities.IntegratedGpu = caps.Integrated;
     Engine::GAPI->GetRendererState().RendererSettings.ApplyDeviceCapabilities( m_DeviceCapabilities );
+    Logging::Inf( "Device is {}integrated; integrated-GPU shader tuning {}.", m_DeviceCapabilities.IntegratedGpu ? "" : "not ",
+        Engine::GAPI->GetRendererState().RendererSettings.DebugSettings.FeatureSet.IntegratedGpuTuning ? "on" : "off" );
+    m_UmaDirectBufferWrites = caps.Integrated && caps.GpuUploadHeap
+        && Engine::GAPI->GetRendererState().RendererSettings.UseUmaDirectBufferWrites;
+    {
+        const GothicRendererSettings& rs = Engine::GAPI->GetRendererState().RendererSettings;
+        Logging::Inf( "GPU upload heap (ReBAR) {}; rings in it: instances {}, constants {}, vertices {}, draw args {}.",
+            caps.GpuUploadHeap ? "available" : "unavailable", rs.UseGpuUploadRings ? "on" : "off",
+            rs.UseGpuUploadConstants ? "on" : "off", rs.UseGpuUploadVertices ? "on" : "off",
+            rs.UseGpuUploadDrawArgs && m_Api == Rhi::Backend::D3D12 ? "on" : "off" );
+    }
+    if ( caps.Integrated ) {
+        Logging::Inf( "UMA: cache-coherent {}, GPU_UPLOAD heap {}; direct static buffer writes {}.",
+            caps.CacheCoherentUma ? "yes" : "no", caps.GpuUploadHeap ? "yes" : "no", m_UmaDirectBufferWrites ? "on" : "off" );
+    }
 
     if ( !CreateUploadObjects() ) {
         Logging::Err( "D3D12GraphicsEngine::Init: failed to create upload objects." );
@@ -177,6 +227,10 @@ XRESULT D3D12GraphicsEngine::Init() {
         }
         D3D12ShaderBackend::SetHeapCheck( m_HeapCheck != nullptr );
     }
+    if ( GpuDebug::GpuTimers() && m_Api == Rhi::Backend::D3D12 ) {
+        m_GpuTimers = std::make_unique<D3D12GpuTimers>();
+        if ( !m_GpuTimers->Init( m_Rhi.Get(), kBackBufferMax ) ) m_GpuTimers.reset();
+    }
     if ( !m_TexturePool.Attach( *this ) ) {
         // Non-fatal: nothing consumes the pool yet (see D3D12RenderGraph.h), so a failure here just means
         // that infrastructure stays unavailable until the next Init(). Nothing in today's frame depends on it.
@@ -187,20 +241,29 @@ XRESULT D3D12GraphicsEngine::Init() {
         Logging::Wrn( "D3D12GraphicsEngine::Init: failed to create the render-graph aliasing arena." );
     }
     m_ShaderBackend.SetTarget( caps.Shaders );
+    // Compile everything a previous run used on all cores (a no-op until a run has recorded the manifest).
+    // The workers run ahead of / next to the serial pipeline creation below: a shader that is still being compiled
+    // is waited for, one nobody started yet is compiled by the pass that needs it.
+    m_ShaderBackend.StartPrecompile( "startup", false,
+        D3D12ShaderBackend::SettingsKey( Engine::GAPI->GetRendererState().RendererSettings ) );
     if ( !m_Pipelines.Init( m_Rhi.Get(), &m_ShaderBackend ) ) {
         Logging::Err( "D3D12GraphicsEngine::Init: failed to init the pipeline-state module." );
         return XR_FAILED;
     }
+    // The G-buffer prepass PSOs bake the visibility buffer in (or not); changing it needs a restart.
+    m_Pipelines.VisBuffer = Engine::GAPI->GetRendererState().RendererSettings.VisibilityBuffer;
+    m_Pipelines.NormalFormat = Engine::GAPI->GetRendererState().RendererSettings.AccurateNormals
+        ? kGBufferNormalFormat : kGBufferNormalFormatCompact;
     // Must run BEFORE any Create*() too: every scene PSO bakes kSceneColorFormat into RTVFormats[0].
-    // R11G11B10 drops alpha, which TAA's history weight needs; it is also an optional typed-UAV format.
+    // R11G11B10 drops alpha (TAA keeps its own RGBA16F history for that); it is also an optional typed-UAV format.
     {
         auto& rs = Engine::GAPI->GetRendererState().RendererSettings;
-        if ( rs.CompressBackBuffer && !rs.GetUseCompressedBackBuffer() ) {
-            Logging::Inf( "D3D12: CompressBackBuffer ignored while TAA is active; keeping R16G16B16A16_FLOAT." );
-        } else if ( rs.CompressBackBuffer ) {
+        // TAA keeps its history in its own RGBA16F pair (D3D12Taa.cpp), so it does not need the scene colour's alpha.
+        if ( rs.GetUseCompressedBackBuffer( false ) ) {
             if ( m_DeviceCapabilities.TypedUAVLoadAdditionalFormats ) {
                 kSceneColorFormat = DXGI_FORMAT_R11G11B10_FLOAT;
-                Logging::Inf( "D3D12: compressed scene colour (R11G11B10_FLOAT)." );
+                Logging::Inf( "D3D12: compressed scene colour (R11G11B10_FLOAT){}.",
+                    rs.CompressBackBuffer ? "" : ", integrated-GPU tuning" );
             } else {
                 Logging::Wrn( "D3D12: CompressBackBuffer requested but the device lacks "
                     "TypedUAVLoadAdditionalFormats; keeping R16G16B16A16_FLOAT." );
@@ -243,6 +306,7 @@ XRESULT D3D12GraphicsEngine::Init() {
         CreateDisplayOnlyPipelines();
     }
     D3D12ShaderBackend::LogAndResetCacheStats( "startup" );
+    D3D12ShaderBackend::SaveManifest();
     Logging::Inf( "D3D12GraphicsEngine initialized (device + 2D + world + VOB + skeletal + water + particle + decal + HDR tonemap pipelines up). Swapchain is created once the game window is set." );
     return XR_SUCCESS;
 }
@@ -319,7 +383,7 @@ bool D3D12GraphicsEngine::InitScene() {
         Logging::Err( "D3D12GraphicsEngine::Init: failed to create the skeletal ExecuteIndirect resources." );
         return false;
     }
-    if ( !CreateShadowConstantBuffer() || !m_ShadowMap.Init() ) {
+    if ( !CreateLightConstantBuffer() || !CreateShadowConstantBuffer() || !m_ShadowMap.Init() ) {
         // Fatal: the lit world PSO samples the shadow map (t4) + CB (b3) unconditionally, so a missing map would
         // leave those root slots unbound. Failing here cleanly falls back to D3D11 (D3D12 is dev-forced/opt-in).
         // Runs after the depth-prepass + VOB + skeletal pipelines so the caster PSOs can reuse all three depth VS blobs.
@@ -456,6 +520,13 @@ bool D3D12GraphicsEngine::InitScene() {
     if ( !m_Pipelines.CreateGtao() ) {
         Logging::Wrn( "D3D12GraphicsEngine::Init: failed to create the XeGTAO pipeline "
             "(AO mode 'ASSAO' will fall back to the simple SSAO)." );
+    }
+    // Screen-space GI. Non-fatal: IsSsgiEnabled() reports false and the lit passes keep their plain ambient.
+    if ( !m_Pipelines.CreateSsgi() ) {
+        Logging::Wrn( "D3D12GraphicsEngine::Init: failed to create the SSGI pipeline (screen-space GI will be unavailable)." );
+    }
+    if ( !m_Pipelines.CreateDdgi() ) {
+        Logging::Wrn( "D3D12GraphicsEngine::Init: failed to create the DDGI pipeline (ray-traced GI will be unavailable)." );
     }
     // Motion-vector G-buffer support (camera-velocity fill + debug overlay). Non-fatal: nothing consumes the
     // velocity/normal targets yet (TAA consumes velocity; FSR3 is still to come, and XeGTAO deliberately derives
@@ -875,6 +946,39 @@ bool D3D12GraphicsEngine::UploadBufferData( Rhi::Resource* dst, UINT64 dstOffset
 }
 
 
+HRESULT D3D12GraphicsEngine::CreateStaticBuffer( const D3D12_RESOURCE_DESC& desc, ComPtr<Rhi::Resource>& out, bool& outDirect ) {
+	outDirect = false;
+	if ( m_UmaDirectBufferWrites ) {
+		// Same COMMON birth state as the DEFAULT path: buffers promote implicitly, and the arenas' explicit
+		// COPY_DEST -> read barriers (morph refresh) keep working unchanged.
+		const HRESULT hr = m_Rhi->CreateResource( D3D12_HEAP_TYPE_GPU_UPLOAD, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+			out.ReleaseAndGetAddressOf() );
+		if ( SUCCEEDED( hr ) ) {
+			outDirect = true;
+			return hr;
+		}
+		static std::atomic<bool> s_logged{ false };
+		if ( !s_logged.exchange( true ) )
+			Logging::Wrn( "UMA: a GPU_UPLOAD static buffer failed to allocate (0x{:08X}); falling back to DEFAULT + copy.",
+				static_cast<uint32_t>( hr ) );
+	}
+	return m_Rhi->CreateResource( D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, out.ReleaseAndGetAddressOf() );
+}
+
+
+bool D3D12GraphicsEngine::WriteBufferDirect( Rhi::Resource* dst, UINT64 dstOffset, const void* srcData, UINT64 sizeInBytes ) {
+	if ( !dst || !srcData || sizeInBytes == 0 ) return false;
+	// Write-combined on D3D12: one sequential memcpy, never read back.
+	D3D12_RANGE noRead = { 0, 0 };
+	void* mapped = nullptr;
+	if ( FAILED( dst->Map( 0, &noRead, &mapped ) ) ) return false;
+	memcpy( static_cast<uint8_t*>( mapped ) + dstOffset, srcData, static_cast<size_t>( sizeInBytes ) );
+	const D3D12_RANGE written = { static_cast<SIZE_T>( dstOffset ), static_cast<SIZE_T>( dstOffset + sizeInBytes ) };
+	dst->Unmap( 0, &written );
+	return true;
+}
+
+
 bool D3D12GraphicsEngine::BeginCopyBatch() {
 	if ( m_CopyBatchOpen ) return true;
 	Rhi::Device* device = m_Rhi.Get();
@@ -983,7 +1087,8 @@ bool D3D12GraphicsEngine::CreateSrvHeap() {
 	static_assert( kMaterialFxTableSlot == kSrvHeapCapacity - 1, "the MaterialFx table owns the heap's last slot" );
 	static_assert( kSrvHeapCapacity - 1 <= MaterialFx::kDiffuseSlotMask, "packed diffuse indices hold 16-bit slots" );
 	static_assert( D3D12HeapCheck::kReportSlot == kSrvHeapCapacity - 3 && D3D12HeapCheck::kLiveSlot == kSrvHeapCapacity - 2
-		&& kFarFieldVertexSlot == kSrvHeapCapacity - kReservedTopSlots && D3D12HeapCheck::kFirstReservedSlot == kFarFieldVertexSlot
+		&& kMaterialMapsSlot == kSrvHeapCapacity - kReservedTopSlots && kFarFieldVertexSlot == kMaterialMapsSlot + 1
+		&& D3D12HeapCheck::kFirstReservedSlot == kMaterialMapsSlot
 		&& D3D12HeapCheck::kHeapSize == kSrvHeapCapacity, "heap-check slots sit just below the MaterialFx table" );
 	m_SrvHeapCapacity = kSrvHeapCapacity - kReservedTopSlots;
 	m_SrvAllocated = 0;
@@ -1042,6 +1147,14 @@ bool D3D12GraphicsEngine::CreateMaterialFxTable() {
 	farSrv.Buffer.NumElements = 1;
 	farSrv.Buffer.StructureByteStride = sizeof( uint32_t );
 	m_Rhi->CreateShaderResourceView( m_FarFieldVertexBuffer.Get(), &farSrv, GetSrvCpuHandle( kFarFieldVertexSlot ) );
+
+	// Material maps: all "none"; the first world frame uploads the table (UpdateMaterialMaps) before any pass reads it
+	{
+		std::lock_guard<std::mutex> lock( m_SrvHeapMutex );
+		m_MaterialMaps.assign( static_cast<size_t>( kMaterialMapsSlot + kReservedTopSlots ) * 2, 0u );
+		for ( size_t i = 0; i < m_MaterialMaps.size(); i += 2 ) m_MaterialMaps[i] = kMaterialMapsNone;
+		m_MaterialMapsDirty = true;
+	}
 	return true;
 }
 
@@ -1137,6 +1250,12 @@ void D3D12GraphicsEngine::FreeSrvSlot( UINT slot ) {
 	device->CreateShaderResourceView( m_WhiteTexture->GetResource(), &nullDesc, cpuHandle );
 
 	m_FreeSrvSlots.push_back( slot );
+	// A recycled diffuse slot must not inherit the old texture's height map (the mirror is guarded by this lock)
+	if ( static_cast<size_t>( slot ) * 2 + 1 < m_MaterialMaps.size() && m_MaterialMaps[slot * 2] != kMaterialMapsNone ) {
+		m_MaterialMaps[slot * 2] = kMaterialMapsNone;
+		m_MaterialMaps[slot * 2 + 1] = 0;
+		m_MaterialMapsDirty = true;
+	}
 	if ( m_HeapCheck ) m_HeapCheck->SetLive( slot, false );
 	if ( m_GpuScene ) m_GpuScene->OnSrvSlotFreed( slot );
 	if ( m_GpuWorld ) m_GpuWorld->OnSrvSlotFreed( slot );
@@ -1193,6 +1312,7 @@ bool D3D12GraphicsEngine::CreateShadowConstantBuffer() {
     // [kWetSkyCbOffset,  ..) UploadWetnessConstants        — wet-sky tint + moon direction
     // [kRtSunCbOffset,  512) UploadRtSunConstants          — the transparents' inline sun ray
     // [kFarFieldCbOffset, ..) UpdateFarField               — the static-light far-field crossfade
+    // [kWorldTessCbOffset,..) UploadWorldTessConstants     — world tessellation camera/factor block (b11)
     // Each writer static_asserts its own block size against these offsets; keep them in sync with the HLSL
     // ShadowCB declaration.
     D3D12MA::ALLOCATION_DESC uploadAlloc = {};
@@ -1208,7 +1328,7 @@ bool D3D12GraphicsEngine::CreateShadowConstantBuffer() {
     cbDesc.SampleDesc.Count = 1;
     cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     for ( UINT i = 0; i < kBackBufferCount; ++i ) {
-        if ( FAILED( m_Rhi->CreateResource( uploadAlloc.HeapType, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, m_ShadowCB[i].ReleaseAndGetAddressOf() ) ) )
+        if ( FAILED( CreateGpuReadRing( cbDesc, m_ShadowCB[i], GpuRing::Constants ) ) )
             return false;
         m_ShadowCB[i]->SetName( L"ShadowSamplingCB" );
         D3D12_RANGE noRead = { 0, 0 };
@@ -1587,7 +1707,7 @@ void D3D12GraphicsEngine::PlanDisplayChain() {
 	if ( !m_LdrCopyReady ) return;
 
 	int passes = 0;
-	if ( WillRunSMAA() ) ++passes;
+	if ( WillRunSMAA() && !m_Fsr1LateFrame ) ++passes;   // late FSR 1 already ran SMAA at render res
 	if ( WillRunSharpen() ) ++passes;
 	if ( WillRunUnderwaterFX() ) ++passes;
 	if ( passes == 0 ) return;
@@ -1877,7 +1997,7 @@ void D3D12GraphicsEngine::EncodeHdrDisplayToBackBuffer() {
 
 XRESULT D3D12GraphicsEngine::SetWindow( HWND hWnd ) {
     Logging::Inf( "D3D12: creating the swapchain." );
-    CommonSetWindow( hWnd ); // stores m_OutputWindow, force-activates, clips cursor, hides mouse cursor
+    CommonSetWindow( hWnd ); // stores m_OutputWindow, keeps it hidden until the first Present, hides mouse cursor
 
     // Use the configured target resolution (NOT the current client rect — Gothic creates its window
     // tiny, so GetClientRect here would size the swapchain to a few pixels). Mirrors the D3D11 path,
@@ -1889,6 +2009,8 @@ XRESULT D3D12GraphicsEngine::SetWindow( HWND hWnd ) {
         size = INT2( std::max<int>( 800, rc.right - rc.left ), std::max<int>( 600, rc.bottom - rc.top ) );
     }
 
+    // The player's choice; OnResize clamps what actually gets used to the window's monitor.
+    SetPreferredResolution( size );
     m_NewResolution = size;
     return OnResize( size );
 }
@@ -1896,11 +2018,22 @@ XRESULT D3D12GraphicsEngine::SetWindow( HWND hWnd ) {
 
 void D3D12GraphicsEngine::QueueSrvResourceForRelease( UINT slot, Microsoft::WRL::ComPtr<Rhi::Resource> resource )
 {
-    QueueCleanupJob( [this, slot, resource = std::move(resource)]() {
-        // Recycle the descriptor slot safely
-        this->FreeSrvSlot( slot );
+    // Two steps. The GPU scene and world tables keep naming this slot until they re-resolve, and frames
+    // recorded in between still sample it, so the deadline is the last frame that used it, not the frame the
+    // texture died in:
+    //  1. now: they learn the slot is retiring, and their next ProcessFeedback re-resolves every template /
+    //     material naming it (thread safe: a texture can die on a loader thread);
+    //  2. once the frame that queued this has retired, the job re-queues itself, so the slot is rewritten,
+    //     recycled and the resource dropped only after the frames that may still have named it retired too.
+    if ( m_GpuScene ) m_GpuScene->OnSrvSlotFreed( slot );
+    if ( m_GpuWorld ) m_GpuWorld->OnSrvSlotFreed( slot );
+    QueueCleanupJob( [this, slot, resource = std::move( resource )]() mutable {
+        QueueCleanupJob( [this, slot, resource = std::move( resource )]() {
+            // Recycle the descriptor slot safely
+            this->FreeSrvSlot( slot );
 
-        // The ComPtr 'resource' capture naturally dies here, releasing the ID3D12Resource;
+            // The ComPtr 'resource' capture naturally dies here, releasing the ID3D12Resource;
+        } );
     } );
 }
 
@@ -2020,6 +2153,7 @@ bool D3D12GraphicsEngine::CreateRenderResolutionTargets( INT2 renderSize ) {
     CreateMotionResources( renderSize ); // motion-vector + normal G-buffer; prepass falls back to depth-only
     CreateTaaResources( renderSize );    // also drops the history, which any resolution change invalidates
     CreateSsrHistoryResources( renderSize ); // opaque-SSR previous-frame color+depth; see D3D12Ssr.cpp
+    CreateSsgiResources( renderSize );       // screen-space GI; see D3D12SSGI.cpp
     m_TransparencyBackdropAttempted = false;   // lazy, like DoF: only re-size if it exists
     if ( m_TransparencyBackdrop ) CreateTransparencyBackdrop( renderSize );
     // DoF textures are built lazily (~20 MB of VA, off by default), so only re-size them if they exist.
@@ -2126,9 +2260,9 @@ bool D3D12GraphicsEngine::CreateFrameResources() {
 
     // Fixed RTV slots: 0..kBackBufferMax-1 unused (keeps the offsets below stable), kBackBufferMax scene colour,
     // +3 HDR display, +4/+5 motion/normal G-buffer (D3D12Motion.cpp), +6/+7 LDR display-chain scratches (D3D12PostFX.cpp),
-    // +8 FSR reactive mask (D3D12Fsr.cpp).
+    // +8 FSR reactive mask, +9/+10 FSR 1 late render-res LDR pair (D3D12Fsr.cpp).
     D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc = {};
-    rtvHeapDesc.NumDescriptors = kBackBufferMax + 9;
+    rtvHeapDesc.NumDescriptors = kBackBufferMax + 12;   // +11: the visibility buffer (CreateMotionResources)
     rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     if ( FAILED( m_Rhi->CreateDescriptorHeap( &rtvHeapDesc, m_RtvHeap.ReleaseAndGetAddressOf() ) ) )
@@ -2197,8 +2331,20 @@ void D3D12GraphicsEngine::WaitForFrameLatencyWaitable() {
 }
 
 
+bool D3D12GraphicsEngine::PickVisibilityBuffer( int x, int y, VisPickHit& out ) {
+    return m_VisPick && m_VisPick->Pick( x, y, out );
+}
+
+bool D3D12GraphicsEngine::SetEditorHighlight( const EditorHighlight& highlight ) {
+    return m_VisOutline && m_VisOutline->SetHighlight( highlight );
+}
+
+
 XRESULT D3D12GraphicsEngine::OnBeginFrame() {
     if ( !m_SwapChainReady ) return XR_SUCCESS;
+    m_VertexPullWorld = false;   // re-latched in OnStartWorldRendering; a frame without it stays on the IA path
+    m_Pipelines.VertexPullActive = false;
+    m_WorldTessActive = false;
 
     if ( !g_MainLoopFramePacingInstalled ) {
         FrameMark;
@@ -2242,6 +2388,8 @@ XRESULT D3D12GraphicsEngine::OpenFrame() {
     // Closed+Executed+Presented at this point (no open recording to disrupt), so this is the one place in
     // the frame it's safe to stall the GPU and swap the depth/scene-color/swapchain resources out from under
     // ourselves. Mirrors D3D11GraphicsEngine::OnBeginFrame's `if (NewResolution != Resolution) OnResize(...)`.
+    // UpdateOutputWindow first: it retargets the request when the window moved to another monitor.
+    UpdateOutputWindow( m_NewResolution );
     if ( m_NewResolution.x > 0 && m_NewResolution.y > 0
         && ( m_NewResolution.x != m_BackbufferResolution.x || m_NewResolution.y != m_BackbufferResolution.y ) ) {
         OnResize( m_NewResolution );
@@ -2264,6 +2412,24 @@ XRESULT D3D12GraphicsEngine::OpenFrame() {
 
     // Same spot, same reasoning, for an AO-resolution change (ImGui combo / ini).
     ApplyPendingAoResolutionChange();
+
+    // Settings that select shader permutations (integrated-GPU tuning and the features it compiles out): when
+    // they no longer match what was compiled, recompile. The static stops a failing compile from retrying
+    // every frame (ApplyPendingShaderReload rolls back, so the keys would keep differing).
+    {
+        static uint32_t requestedKey = ~0u;
+        const auto& rs = Engine::GAPI->GetRendererState().RendererSettings;
+        D3D12ShaderBackend::ObserveWeather( rs );
+        const uint32_t compiled = D3D12ShaderBackend::CompiledSettingsKey();
+        const uint32_t wanted = D3D12ShaderBackend::SettingsKey( rs );
+        if ( compiled != ~0u && wanted != compiled && wanted != requestedKey ) {
+            Logging::Inf( "D3D12: shader feature settings changed (0x{:x} -> 0x{:x}), reloading shaders.", compiled, wanted );
+            requestedKey = wanted;
+            ReloadShaders( ShaderCategory::All );
+        } else if ( wanted == compiled ) {
+            requestedKey = ~0u;
+        }
+    }
 
     // Same spot, same reasoning, for a pending shader hot-reload request (ReloadShaders only records it —
     // see ApplyPendingShaderReload's comment for the GPU-flush + rollback-on-failure this does).
@@ -2308,6 +2474,10 @@ XRESULT D3D12GraphicsEngine::OpenFrame() {
     m_CmdList.ResetStats();
     for ( UINT s = 0; s < kShadowRecordSlots; ++s ) m_ShadowCmdLists[s][m_FrameIndex].ResetStats();
     if ( m_HeapCheck ) m_HeapCheck->BeginFrame( m_CmdList, m_FrameIndex );
+    if ( m_GpuTimers ) {
+        m_GpuTimers->BeginFrame( m_FrameIndex );
+        m_GpuFrameZone = m_GpuTimers->Begin( m_CmdList, "frame" );
+    }
 
     m_CmdList->TransitionBarrier( m_BackBuffers[m_BackBufferIndex].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET );
     UploadMaterialFxTable();
@@ -2675,7 +2845,11 @@ void D3D12GraphicsEngine::HandleDeviceRemoved( HRESULT removedReason, const char
     auto msg = std::format( "{} device removed at {} (reason: 0x{:08X}). See Log.txt for GPU breadcrumbs.",
         vulkan ? "Vulkan" : "D3D12", context, static_cast<uint32_t>( removedReason ) );
     Logging::Wrn( "{}", msg.c_str() );
-    MessageBoxA( NULL, msg.c_str(), vulkan ? "GD3D11 (Vulkan): Device Removed" : "GD3D11 (DX12): Device Removed", MB_OK );
+    // An automation run is unattended and its window never activates: a modal box would sit there invisibly, and
+    // its message loop would keep serving automation commands against the dead device (each answering OK) while
+    // exit() never runs. Log and leave instead, so the driver sees the process end.
+    if ( !AutomationInput::IsActive() )
+        MessageBoxA( NULL, msg.c_str(), vulkan ? "GD3D11 (Vulkan): Device Removed" : "GD3D11 (DX12): Device Removed", MB_OK );
     exit( removedReason );
 }
 
@@ -2739,6 +2913,10 @@ XRESULT D3D12GraphicsEngine::Present() {
         DX_ZONE( m_CmdList.Get(), "Texture upload flush (end of frame)" );
         FlushTextureUploads();
     }
+    if ( m_GpuTimers ) {
+        m_GpuTimers->End( m_CmdList, m_GpuFrameZone );
+        m_GpuTimers->Resolve( m_CmdList );
+    }
 
     if ( FAILED( m_CmdList->Close() ) ) return XR_FAILED;
 
@@ -2774,11 +2952,14 @@ XRESULT D3D12GraphicsEngine::Present() {
         } else {
             auto msg = std::format( "D3D12 Present failed (0x{:08X})", r );
             Logging::Wrn( "D3D12 Present failed (0x{:x}).", r );
-            MessageBoxA( NULL, msg.c_str(), "GD3D11 (DX12): Error", MB_OK);
+            if ( !AutomationInput::IsActive() ) MessageBoxA( NULL, msg.c_str(), "GD3D11 (DX12): Error", MB_OK );
         }
         exit( hr );
         return XR_FAILED;
     }
+
+    // The first presented frame shows the (until now hidden) window.
+    OnOutputPresented();
 
     MoveToNextFrame( frameFenceValue, submittedOrdinal );
     return XR_SUCCESS;
@@ -3003,19 +3184,34 @@ void D3D12GraphicsEngine::SubmitRecordedCommandsAndReopen( Rhi::CommandList* con
 }
 
 
-HRESULT D3D12GraphicsEngine::CreateGpuReadRing( const D3D12_RESOURCE_DESC& desc, ComPtr<Rhi::Resource>& out ) {
-    static bool s_logged = false;
-    const bool wanted = Engine::GAPI->GetRendererState().RendererSettings.UseGpuUploadRings;
-    if ( wanted && m_Rhi->GetCaps().GpuUploadHeap ) {
+D3D12_HEAP_TYPE D3D12GraphicsEngine::GpuReadRingHeap( GpuRing ring ) const {
+    const GothicRendererSettings& s = Engine::GAPI->GetRendererState().RendererSettings;
+    bool wanted = false;
+    switch ( ring ) {
+    case GpuRing::Instances: wanted = s.UseGpuUploadRings; break;
+    case GpuRing::Constants: wanted = s.UseGpuUploadConstants; break;
+    case GpuRing::Vertices:  wanted = s.UseGpuUploadVertices; break;
+    // Vulkan replays some ExecuteIndirect signatures on the CPU, which reads the arguments: never from ReBAR.
+    case GpuRing::DrawArgs:  wanted = s.UseGpuUploadDrawArgs && m_Api == Rhi::Backend::D3D12; break;
+    default: break;
+    }
+    return wanted && m_Rhi->GetCaps().GpuUploadHeap ? D3D12_HEAP_TYPE_GPU_UPLOAD : DefaultUploadHeapType;
+}
+
+
+HRESULT D3D12GraphicsEngine::CreateGpuReadRing( const D3D12_RESOURCE_DESC& desc, ComPtr<Rhi::Resource>& out, GpuRing ring ) {
+    static constexpr const char* kNames[] = { "instance", "constant", "vertex", "draw-argument" };
+    static std::atomic<bool> s_logged[static_cast<size_t>( GpuRing::Count )] = {};
+    const size_t idx = static_cast<size_t>( ring );
+    if ( GpuReadRingHeap( ring ) == D3D12_HEAP_TYPE_GPU_UPLOAD ) {
         const HRESULT hr = m_Rhi->CreateResource( D3D12_HEAP_TYPE_GPU_UPLOAD, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
             out.ReleaseAndGetAddressOf(), 0 );
         if ( SUCCEEDED( hr ) ) {
-            if ( !std::exchange( s_logged, true ) ) Logging::Inf( "D3D12: GPU-read rings use GPU_UPLOAD (VRAM) memory." );
+            if ( !s_logged[idx].exchange( true ) ) Logging::Inf( "GPU upload: {} rings use GPU_UPLOAD (VRAM) memory.", kNames[idx] );
             return hr;
         }
-        Logging::Wrn( "D3D12: a GPU_UPLOAD ring failed to allocate (0x{:08X}); falling back to UPLOAD.", static_cast<uint32_t>( hr ) );
-    } else if ( wanted && !std::exchange( s_logged, true ) ) {
-        Logging::Inf( "D3D12: GPU upload rings requested, but the device has no GPU_UPLOAD heap (Resizable BAR off?)." );
+        Logging::Wrn( "GPU upload: a GPU_UPLOAD {} ring failed to allocate (0x{:08X}); falling back to UPLOAD.",
+            kNames[idx], static_cast<uint32_t>( hr ) );
     }
     return m_Rhi->CreateResource( DefaultUploadHeapType, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, out.ReleaseAndGetAddressOf(), 0 );
 }
@@ -3463,18 +3659,17 @@ void D3D12GraphicsEngine::ApplyPendingAoResolutionChange() {
 XRESULT D3D12GraphicsEngine::OnResize( INT2 newSize ) {
     if ( newSize.x <= 0 || newSize.y <= 0 ) return XR_SUCCESS;
 
-    // Never exceed the monitor's current desktop resolution, no matter where the size came from (initial
-    // SetWindow() at launch, an in-game TriggerResize(), a stale/forced ini or -zRes commandline value,
-    // etc.) — clamping only the ImGui dropdown's offered list isn't enough, since callers can still reach
-    // OnResize() directly with an oversized value. A window/swapchain bigger than the desktop is at best
-    // wasted GPU memory (DXGI_SCALING_STRETCH silently covers for it) and at worst an off-screen window.
-    const int maxWidth = GetSystemMetrics( SM_CXSCREEN );
-    const int maxHeight = GetSystemMetrics( SM_CYSCREEN );
-    if ( maxWidth > 0 && maxHeight > 0 && ( newSize.x > maxWidth || newSize.y > maxHeight ) ) {
-        Logging::Wrn( "D3D12GraphicsEngine::OnResize: requested {}x{} exceeds the desktop resolution ({}x{}) — clamping.",
-            newSize.x, newSize.y, maxWidth, maxHeight );
-        newSize.x = std::min( newSize.x, maxWidth );
-        newSize.y = std::min( newSize.y, maxHeight );
+    // Never exceed the current desktop resolution of the monitor the window is on (not the primary one),
+    // no matter where the size came from (initial SetWindow() at launch, an in-game TriggerResize(), a
+    // stale/forced ini or -zRes commandline value, a 4K ini on a 1080p monitor, etc.) — clamping only the
+    // ImGui dropdown's offered list isn't enough, since callers can still reach OnResize() directly with
+    // an oversized value. A window/swapchain bigger than the monitor is at best wasted GPU memory
+    // (DXGI_SCALING_STRETCH silently covers for it) and at worst an off-screen window.
+    const INT2 clamped = ClampToOutputMonitor( newSize );
+    if ( clamped != newSize ) {
+        Logging::Wrn( "D3D12GraphicsEngine::OnResize: requested {}x{} exceeds the monitor's resolution — using {}x{}.",
+            newSize.x, newSize.y, clamped.x, clamped.y );
+        newSize = clamped;
         m_NewResolution = newSize;   // keep in sync so OnBeginFrame doesn't re-trigger this every frame
     }
 
@@ -3513,6 +3708,7 @@ XRESULT D3D12GraphicsEngine::TriggerResize( INT2 resolution ) {
     // top of the next OnBeginFrame, never here. This can run mid-frame (e.g. from the ImGui settings window,
     // while the command list is open and mid-recording), and resizing the swapchain/depth/scene-color targets
     // right now would touch resources the currently-recording command list still references.
+    SetPreferredResolution( resolution );
     m_NewResolution = resolution;
     return XR_SUCCESS;
 }
@@ -3533,52 +3729,86 @@ XRESULT D3D12GraphicsEngine::ReloadShaders( ShaderCategory categories ) {
 
 
 void D3D12GraphicsEngine::ApplyPendingShaderReload() {
+    // A reload never blocks the frame except for the short swap at the end:
+    //   - the manifest is replayed on worker threads (edited sources, the permutation of changed settings), and
+    //   - at the same time the whole pipeline set is rebuilt as a copy, its passes running concurrently; a pass
+    //     starts as soon as its own shaders are compiled (a shader that is still being compiled is waited for, one
+    //     nobody started yet is compiled by the pass itself), not after all of them;
+    //   - once the copy is complete (frame start, GPU idle) it replaces the live set, and the outside dependents
+    //     (shadow casters, indirect command signatures) are rebuilt from the cache.
+    if ( m_ReloadStage == ReloadStage::Building ) {
+        if ( !m_PipelineBuildDone.load( std::memory_order_acquire ) ) return;   // next frame
+        if ( m_PipelineBuildThread.joinable() ) m_PipelineBuildThread.join();
+        FinishPipelineSwap();
+        return;
+    }
     if ( m_PendingShaderReload == ShaderCategory::None ) return;
-    // Clear immediately: whatever we're about to do covers everything requested up to this point, and any
-    // request that arrives *during* the reload (there can't be one — this runs synchronously on the same
-    // thread ImGui/the settings code calls ReloadShaders from, before the next frame even opens) must not
-    // be lost by an unrelated later clear.
+
+    // Clear now: the pipeline set built below covers everything requested up to this point; a request that
+    // arrives while it is being built starts the next reload once this one has swapped in.
     m_PendingShaderReload = ShaderCategory::None;
-
     Logging::Inf( "D3D12: reloading shaders..." );
-    Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Reloading shaders..." );
 
-    // Every current PSO/root-sig/blob must be provably unreferenced by the GPU before ReloadAll() releases
-    // and replaces it (D3D12PipelineState::Create*() destroys-then-recreates; destroying an object the GPU
-    // is still executing against is the corruption this whole path exists to avoid). The previous frame's
-    // command list is already Closed+Executed+Presented at this OnBeginFrame checkpoint, so this flush
-    // drains exactly the in-flight work — no different from what TriggerResize's OnResize already does here.
-    WaitForGpuIdle();
+    D3D12ShaderBackend::HoldSources( true );   // the pass threads read the same sources: keep them off VDFS
+    m_ShaderBackend.StartPrecompile( "reload", true,
+        D3D12ShaderBackend::SettingsKey( Engine::GAPI->GetRendererState().RendererSettings ) );   // false: nothing to replay
 
-    // Snapshot the fully-working pipeline state before touching anything. Every member is a ComPtr (or a
-    // container of them) or trivially-copyable, so this is a cheap AddRef pass, not a GPU operation — and it
-    // is what makes a partial/failed reload safe: if any FATAL pass fails to recompile below, every ComPtr
-    // this copy still holds is restored verbatim, so no draw call can ever observe a null "was working a
-    // second ago" PSO. Non-fatal (optional) passes are allowed to end up degraded on their own, same as a
-    // fresh Init() would leave them — every draw site for those already guards on the PSO existing.
-    D3D12PipelineState backup = m_Pipelines;
+    // Copy of the working set (every member is a ComPtr, a container of them or trivially copyable, so this is a
+    // cheap AddRef pass). The worker rebuilds the copy; a failed rebuild is simply dropped, the live set was never
+    // touched, so no draw call can ever observe a null "was working a second ago" PSO.
+    m_PendingPipelines = std::make_unique<D3D12PipelineState>( m_Pipelines );
+    m_PipelineBuildDone = false;
+    m_PipelineBuildOk = false;
+    m_PipelineFailedFatal.clear();
+    m_PipelineFailedOptional.clear();
+    D3D12ShaderBackend::BeginPipelineBuild();
+    m_ReloadStage = ReloadStage::Building;
+    const bool hdr = m_HdrOutputActive, scene = m_SceneEnabled;
+    const unsigned threads = std::clamp( std::thread::hardware_concurrency() / 2u, 2u, 8u );   // leave the game its cores
+    auto build = [this, hdr, scene, threads] {
+        m_PipelineBuildOk = m_PendingPipelines->ReloadAll( hdr, scene, m_PipelineFailedFatal, m_PipelineFailedOptional, threads );
+        m_PipelineBuildDone.store( true, std::memory_order_release );
+    };
+    try {
+        m_PipelineBuildThread = std::thread( build );
+    } catch ( const std::system_error& ) {
+        build();   // no thread to build on: do it here, as the reload always used to
+    }
+}
 
-    std::vector<std::string> failedFatal, failedOptional;
-    const bool ok = m_Pipelines.ReloadAll( m_HdrOutputActive, m_SceneEnabled, failedFatal, failedOptional );
+/** The end of a reload (frame start, the pipeline thread is joined): swaps the rebuilt pipeline set in. */
+void D3D12GraphicsEngine::FinishPipelineSwap() {
+    m_ReloadStage = ReloadStage::Idle;
+    D3D12ShaderBackend::EndPipelineBuild();
+    D3D12ShaderBackend::StopPrecompile();   // what is left of the batch only warms shaders nobody asked for yet
+    D3D12ShaderBackend::HoldSources( false );
+    std::unique_ptr<D3D12PipelineState> next = std::move( m_PendingPipelines );
 
-    if ( !ok ) {
-        m_Pipelines = backup;   // whole-state rollback — see ReloadAll's header comment for why this is safe
+    if ( !m_PipelineBuildOk || !next ) {
         std::string names;
-        for ( const auto& n : failedFatal ) { if ( !names.empty() ) names += ", "; names += n; }
+        for ( const auto& n : m_PipelineFailedFatal ) { if ( !names.empty() ) names += ", "; names += n; }
         Logging::Wrn( "D3D12: shader reload failed ({}) - keeping the previous, working shaders. Fix the shader source and reload again.",
                      names );
         Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Shader reload FAILED (" + names + ") - kept previous shaders." );
         return;
     }
 
-    if ( !failedOptional.empty() ) {
+    if ( !m_PipelineFailedOptional.empty() ) {
         std::string names;
-        for ( const auto& n : failedOptional ) { if ( !names.empty() ) names += ", "; names += n; }
+        for ( const auto& n : m_PipelineFailedOptional ) { if ( !names.empty() ) names += ", "; names += n; }
         Logging::Wrn( "D3D12: shader reload finished with degraded passes ({}) - those effects are disabled/simplified until fixed and reloaded again.",
                    names );
     }
+
+    // Every old PSO/root-sig/blob must be provably unreferenced by the GPU before the assignment releases it. The
+    // previous frame's command list is already Closed+Executed+Presented at this OnBeginFrame checkpoint, so this
+    // flush drains exactly the in-flight work.
+    WaitForGpuIdle();
+    next->VertexPullActive = m_Pipelines.VertexPullActive;   // a debug toggle may have flipped while it was being built
+    m_Pipelines = *next;
     RebuildRootSignatureDependents();
     D3D12ShaderBackend::LogAndResetCacheStats( "reload" );
+    D3D12ShaderBackend::SaveManifest();
     Logging::Inf( "D3D12: shaders reloaded." );
 }
 

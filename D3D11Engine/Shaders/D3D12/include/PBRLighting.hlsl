@@ -1,4 +1,19 @@
 #pragma once
+#include "SurfaceGrad.hlsl"
+
+// IGPU_TUNING (global macro from D3D12ShaderBackend::AppendGlobalMacros): 1 on GPUs that share system memory,
+// where registers and bandwidth, not ALU, limit the lit shaders. Defaults the cheaper permutations below.
+#ifndef IGPU_TUNING
+#define IGPU_TUNING 0
+#endif
+// Feature specialisation, only ever set to 0 when IGPU_TUNING is on and the matching setting is off (see
+// D3D12ShaderBackend::AppendGlobalMacros): the code is compiled out so it stops costing registers.
+#ifndef FEAT_RT_SHADOWS
+#define FEAT_RT_SHADOWS 1       // ray-traced sun/point shadow mask decode
+#endif
+#ifndef FEAT_OPAQUE_SSR
+#define FEAT_OPAQUE_SSR 1       // temporal screen-space reflections on opaque surfaces
+#endif
 
 // Shared Forward+ lighting math for World.hlsl / Vob.hlsl / Skeletal.hlsl — previously triplicated verbatim
 // across all three; now a single source of truth. Ported from the D3D11 feat/pbr branch (Shaders/include/
@@ -37,9 +52,13 @@
 // is the depth prepass' surface may call this: the mask belongs to that surface.
 uint2 LoadRtShadowMask( float2 svposXY )
 {
+#if !FEAT_RT_SHADOWS
+    return uint2( 0, 0 );
+#else
     [branch] if ( RtShadowMaskIndex == 0u ) return uint2( 0, 0 );
     Texture2D<uint2> mask = GD_HEAP( RtShadowMaskIndex - 1u );
     return mask.Load( int3( svposXY, 0 ) );
+#endif
 }
 
 // De-lights diffuse textures by lifting baked shadows and softening baked highlights
@@ -129,6 +148,10 @@ static const float kPcfMaxTexels   = 2.0;
 // GetCascadeUVAndBounds blendFactor -> `shadow = lerp(shadow, shadowNext, blendFactor)`).
 static const float kCascadeBlendBand = 0.12;
 
+#ifndef SHADOW_PCF_LITE
+#define SHADOW_PCF_LITE IGPU_TUNING   // cheaper penumbra kernel (see SampleCascadePCF)
+#endif
+
 float SampleCascadePCF( int c, float2 uv, float depth )
 {
     const float texel = 1.0 / ShadowMapSize;
@@ -158,10 +181,20 @@ float SampleCascadePCF( int c, float2 uv, float depth )
     if ( pre == 5.0 ) return 1.0;
 
     float sh = 0.0;
+#if SHADOW_PCF_LITE
+    // Penumbra pixels: 3x3 taps at 1.5 steps (each comparison tap already filters 2x2 texels, so this covers
+    // ~75% of the 5x5's footprint) = 14 fetches in total with the pre-test instead of 30.
+    const float liteStep = pcfStep * 1.5;
+    [unroll] for ( int y = -1; y <= 1; ++y )
+    [unroll] for ( int x = -1; x <= 1; ++x )
+        sh += ShadowMap.SampleCmpLevelZero( shadowCmp, float3( uv + float2( x, y ) * liteStep, c ), depth );
+    return sh / 9.0;
+#else
     [unroll] for ( int y = -2; y <= 2; ++y )
     [unroll] for ( int x = -2; x <= 2; ++x )
         sh += ShadowMap.SampleCmpLevelZero( shadowCmp, float3( uv + float2( x, y ) * pcfStep, c ), depth );
     return sh / 25.0;
+#endif
 }
 
 // Returns 1.0 = fully lit, 0.0 = fully occluded. Picks the first cascade whose footprint contains the point
@@ -261,10 +294,10 @@ static const uint ORM_FORMAT_SHIFT = 30;
 //   0 = ORM       (_ORM.DDS, or the 1x1 default when the material has no FxMap): r=AO g=Roughness b=Metallic
 //   1 = AoRoughness (_OR.DDS): r=AO g=Roughness, Metallic defaults to 0
 //   2 = Roughness   (_R.DDS):  r=Roughness only, AO defaults to 1, Metallic to 0
-float3 SampleOrm( uint packedOrmIndex, float2 uv )
+float3 SampleOrm( uint packedOrmIndex, float2 uv, SurfGrad g )
 {
-    Texture2D ormTex = GD_HEAP( packedOrmIndex & ORM_INDEX_MASK );
-    float4 s = ormTex.Sample( smp, uv );
+    Texture2D ormTex = GD_HEAP_MAT( packedOrmIndex & ORM_INDEX_MASK );
+    float4 s = ormTex.SampleGrad( smp, uv, g.uvDx, g.uvDy );
     uint fmt = packedOrmIndex >> ORM_FORMAT_SHIFT;
     if ( fmt == 1 ) return float3( s.r, s.g, 0.0 );
     if ( fmt == 2 ) return float3( 1.0, s.r, 0.0 );
@@ -331,7 +364,10 @@ float3 PBR_DirectLighting( float3 baseColor, float3 lightColor, float3 N, float3
     if ( NdotL <= 0.0 || attenuation <= 0.0 ) return 0.0;
     // abs (Frostbite): a back-facing facet mirrors; saturate cut spec to 0 next to its 1/k peak (crescent holes).
     float NdotV = abs( dot( N, V ) ) + 1e-5;
-    float3 H = normalize( V + L );
+    // V == -L (light straight behind the surface point as seen from the camera) makes V + L zero, and
+    // normalize(0) is NaN. Guarded so it can't poison the HDR target (bloom spreads one NaN into a box).
+    float3 VL = V + L;
+    float3 H = VL * rsqrt( max( dot( VL, VL ), 1e-8 ) );
     float NdotH = saturate( dot( N, H ) );
     float VdotH = saturate( dot( V, H ) );
     // PBR_DistributionGGX/PBR_GeometrySchlickGGX both take PERCEPTUAL roughness and do their own internal
@@ -352,10 +388,16 @@ float3 PBR_DirectLighting( float3 baseColor, float3 lightColor, float3 N, float3
     float  D = PBR_DistributionGGX( NdotH, cr );
     float  G = PBR_GeometrySmith( NdotV, NdotL, cr );
     lf_t3  F = PBR_FresnelSchlick( lf_t( VdotH ), F0 );
-    lf_t3  specular = lf_t3( F * lf_t( ( D * G ) / max( 4.0 * NdotV * NdotL, 1e-4 ) * specularScale ) );
+    // The specular BRDF term is unbounded: at the minimum roughness D alone peaks at 1/(pi*a2) ~ 77,600, and
+    // a grazing V/L pair multiplies that by ~13 more. Narrowed to fp16 (max 65,504) it became +Inf, then
+    // Inf * a zero light-colour channel = NaN, written into the HDR target for a frame and spread by bloom
+    // into flickering black boxes (indoors, many lights). So it stays fp32 and is capped well below what an
+    // fp16 render target can hold even after a few lights add up; on screen the cap is still pure white.
+    static const float kMaxSpecularBrdf = 2048.0;
+    float  specBrdf = min( ( D * G ) / max( 4.0 * NdotV * NdotL, 1e-4 ) * specularScale, kMaxSpecularBrdf );
     lf_t3  kD = ( lf_t( 1.0 ) - F ) * ( lf_t( 1.0 ) - cm );
     lf_t3  diffuse = kD * albedo16 * lf_t( 1.0 / PBR_PI );
-    return float3( ( diffuse + specular ) * lf_t3( lightColor ) ) * ( NdotL * attenuation );
+    return ( float3( diffuse ) + float3( F ) * specBrdf ) * lightColor * ( NdotL * attenuation );
 }
 
 // --- Sky image-based lighting (indirect diffuse + specular) -----------------------------------------------
@@ -385,32 +427,42 @@ float ComputeSpecularOcclusion( float NdotV, float ao, float roughness )
     return saturate( pow( abs( NdotV + ao ), exp2( -16.0 * roughness - 1.0 ) ) - 1.0 + ao );
 }
 
+// Indirect specular of the sky cube alone, before SkyIblIntensity (EvaluateSkyIBL's specular half).
+// Split-sum weight of the environment radiance a surface reflects toward V (prefiltered radiance * it)
+float3 SpecularEnvWeight( float3 N, float3 V, float3 albedo, float roughness, float metallic, float ao )
+{
+    float  NdotV = saturate( dot( N, V ) );
+    float  cr = saturate( roughness );
+    float3 F0 = lerp( float3( 0.04, 0.04, 0.04 ), albedo, saturate( metallic ) );
+    float2 ab = EnvBRDFApprox( NdotV, cr );
+    // Multiple-scattering energy compensation (Fdez-Aguera): rough metals otherwise lose up to a third.
+    return ( F0 * ab.x + ab.y ) * ComputeSpecularOcclusion( NdotV, ao, cr ) * ( 1.0 + F0 * ( 1.0 / max( ab.x + ab.y, 0.05 ) - 1.0 ) );
+}
+
+float3 EvaluateSkySpecular( float3 N, float3 V, float3 albedo, float roughness, float metallic, float ao )
+{
+    TextureCube specTex = GD_HEAP( SkySpecularIndex );
+    // Perceptual roughness maps to mip via sqrt so the sharp end of the chain gets the resolution it needs
+    // (a linear map spends too many mips on the mirror-like range nothing in Gothic uses).
+    float  mip = sqrt( saturate( roughness ) ) * ( SkySpecularMips - 1.0 );
+    float3 prefiltered = specTex.SampleLevel( smp, reflect( -V, N ), mip ).rgb;
+    return prefiltered * SpecularEnvWeight( N, V, albedo, roughness, metallic, ao );
+}
+
+// Diffuse energy left after the Fresnel and metal share, as the direct term removes it
+float3 DiffuseKd( float3 albedo, float metallic )
+{
+    float cm = saturate( metallic );
+    return ( 1.0 - lerp( float3( 0.04, 0.04, 0.04 ), albedo, cm ) ) * ( 1.0 - cm );
+}
+
 // Returns the full indirect term (diffuse + specular). `ao` is the combined diffuse occlusion
 // (vertex-light AO * material AO * SSAO); the caller has already folded those together.
 float3 EvaluateSkyIBL( float3 N, float3 V, float3 albedo, float roughness, float metallic, float ao )
 {
     TextureCube irrTex  = GD_HEAP( SkyIrradianceIndex );
-    TextureCube specTex = GD_HEAP( SkySpecularIndex );
-
-    float  NdotV = saturate( dot( N, V ) );
-    float3 R = reflect( -V, N );
-    float  cm = saturate( metallic );
-    float  cr = saturate( roughness );
-    float3 F0 = lerp( float3( 0.04, 0.04, 0.04 ), albedo, cm );
-
-    // Diffuse: irradiance * albedo, with the metal/Fresnel energy removed exactly as the direct term does.
-    float3 kD = ( 1.0 - F0 ) * ( 1.0 - cm );
-    float3 irradiance = irrTex.SampleLevel( smp, N, 0 ).rgb;
-    float3 diffuse = irradiance * albedo * kD * ao;
-
-    // Specular: split-sum. Perceptual roughness maps to mip via sqrt so the sharp end of the chain gets the
-    // resolution it needs (a linear map spends too many mips on the mirror-like range nothing in Gothic uses).
-    float  mip = sqrt( cr ) * ( SkySpecularMips - 1.0 );
-    float3 prefiltered = specTex.SampleLevel( smp, R, mip ).rgb;
-    float2 ab = EnvBRDFApprox( NdotV, cr );
-    float3 specular = prefiltered * ( F0 * ab.x + ab.y ) * ComputeSpecularOcclusion( NdotV, ao, cr );
-    // Multiple-scattering energy compensation (Fdez-Aguera): rough metals otherwise lose up to a third.
-    specular *= 1.0 + F0 * ( 1.0 / max( ab.x + ab.y, 0.05 ) - 1.0 );
+    float3 diffuse = irrTex.SampleLevel( smp, N, 0 ).rgb * albedo * DiffuseKd( albedo, metallic ) * ao;
+    float3 specular = EvaluateSkySpecular( N, V, albedo, roughness, metallic, ao );
 
     // SkyIblIntensity is NOT the raw user knob — UploadSkyIblConstants premultiplies it with the ambient
     // strength and the radiance normalization, so this one factor is the complete ambient scale.
@@ -421,12 +473,18 @@ float3 EvaluateSkyIBL( float3 N, float3 V, float3 albedo, float roughness, float
 // Reads the top-down rain occlusion map (RainViewProj/RainShadowIndex; its casters are back faces, so ceilings
 // and roof undersides, never the ground itself). A centre tap plus 8 directions marched outward along a ~39 deg
 // cone, so a room's walls count through the ceiling around them. 1 = open sky, 0 = enclosed, -1 = no map.
+// The ring only takes sky away: a covered centre stays covered. Beyond a tunnel's or canal's own ceiling the map
+// holds nothing (the ground above faces up and is never a caster), so ring taps there read as open sky and used
+// to let 60% of the sky into every underground passage.
 static const float SKYVIS_BIAS = 30.0;   // world units an occluder must clear the receiver by
 static const float SKYVIS_CONE = 0.8;    // cone rise per unit of lateral distance
 static const float2 kSkyVisDirs[8] = {
     float2( 1.0, 0.0 ), float2( 0.7071, 0.7071 ), float2( 0.0, 1.0 ), float2( -0.7071, 0.7071 ),
     float2( -1.0, 0.0 ), float2( -0.7071, -0.7071 ), float2( 0.0, -1.0 ), float2( 0.7071, -0.7071 )
 };
+#ifndef SKY_VISIBILITY_LITE
+#define SKY_VISIBILITY_LITE IGPU_TUNING   // 9 taps instead of 25
+#endif
 #if SKY_VISIBILITY_LITE
 static const uint  SKYVIS_DIR_STEP = 2;   // 4 directions
 static const uint  SKYVIS_RADII_COUNT = 2;
@@ -469,7 +527,7 @@ float SampleSkyVisibility( float3 wpos, float3 N )
         ring += open;
     }
     ring *= float( SKYVIS_DIR_STEP ) / 8.0;
-    return lerp( center, ring, 0.6 );
+    return center * lerp( 1.0, ring, 0.6 );
 }
 
 // Tangent-space normal-map support (ported from feat/pbr Toolbox.h). Both conventions below are the D3D11
@@ -488,14 +546,13 @@ float SampleSkyVisibility( float3 wpos, float3 N )
 #define NORMAL_MAP_RESTORE_Z 1
 #endif
 
-// `p` = the surface position the derivatives are taken of. Byte-for-byte the same function as Toolbox.h's
-// cotangent_frame, and it MUST be called the same way: D3D11 passes -position (see PerturbNormal below).
+// dp1/dp2 = the screen gradients of the surface position, duv1/duv2 those of the uv. Byte-for-byte the same
+// function as Toolbox.h's cotangent_frame (which takes ddx/ddy itself), and it MUST be called the same way:
+// D3D11 passes -position, so the position gradients come in negated (see PerturbNormal below).
 // The handedness comparison is the calibrated convention bias of this pipeline, not a free choice — if
 // normal-mapped specular looks mirrored, flip it in BOTH files at once so the backends never drift apart.
-float3x3 CotangentFrame( float3 N, float3 p, float2 uv )
+float3x3 CotangentFrame( float3 N, float3 dp1, float3 dp2, float2 duv1, float2 duv2 )
 {
-    float3 dp1 = ddx( p ), dp2 = ddy( p );
-    float2 duv1 = ddx( uv ), duv2 = ddy( uv );
     float3 dp2perp = cross( dp2, N ), dp1perp = cross( N, dp1 );
     float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
     float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
@@ -508,18 +565,23 @@ float3x3 CotangentFrame( float3 N, float3 p, float2 uv )
 // (e.g. the wet-ground distortion fallback in World.hlsl) flattens the perturb toward the base normal N.
 // Mirrors Toolbox.h's perturb_normal_restore_z / perturb_normal_rgb (strength == normalmapDepth there).
 //
-// `p` is the WORLD position here, where D3D11's equivalent parameter (confusingly named `V`) is the VIEW
-// position — PS_Diffuse.hlsl passes Input.vViewPosition, not a view *direction*. The space difference is
-// harmless: p_world = R*p_view + camPos, so ddx/ddy differ only by the camera rotation R, N is rotated by
+// The gradients are of the WORLD position here, where D3D11's equivalent parameter (confusingly named `V`) is
+// the VIEW position — PS_Diffuse.hlsl passes Input.vViewPosition, not a view *direction*. The space difference
+// is harmless: p_world = R*p_view + camPos, so ddx/ddy differ only by the camera rotation R, N is rotated by
 // the same R, and cross products commute with a proper rotation — the frame just comes out world-space,
 // which is what the callers want. The SIGN is not harmless: D3D11 calls cotangent_frame( N, -V ), and
 // negating p negates dp1/dp2 and therefore BOTH T and B, which is a 180-degree spin of the tangent frame
 // about N (equivalent to negating nrm.xy). NORMAL_MAP_MODE flips only y and the handedness factor flips
-// only T, so no combination of those two can stand in for this — pass -p, exactly like D3D11 does.
-float3 PerturbNormal( float3 N, float3 p, Texture2D nrmTex, float2 uv, SamplerState samp, float strength = 1.0 )
+// only T, so no combination of those two can stand in for this — negate them, exactly like D3D11 does.
+float3x3 CotangentFrame( float3 N, SurfGrad g )
+{
+    return CotangentFrame( N, -g.posDx, -g.posDy, g.uvDx, g.uvDy );
+}
+
+float3 PerturbNormal( float3 N, SurfGrad g, Texture2D nrmTex, float2 uv, SamplerState samp, float strength = 1.0 )
 {
 #if NORMAL_MAP_RESTORE_Z == 1
-    float2 nxy = nrmTex.Sample( samp, uv ).xy * 2.0 - 1.0;
+    float2 nxy = nrmTex.SampleGrad( samp, uv, g.uvDx, g.uvDy ).xy * 2.0 - 1.0;
   #if NORMAL_MAP_MODE == 2
     nxy.y = -nxy.y;   // flip G channel for DirectX-convention normal maps
   #endif
@@ -527,14 +589,14 @@ float3 PerturbNormal( float3 N, float3 p, Texture2D nrmTex, float2 uv, SamplerSt
     float  nz  = sqrt( saturate( 1.0 - dot( nxy, nxy ) ) );   // reconstruct Z (BC5/BC1)
     float3 nrm = normalize( float3( nxy, nz ) );
 #else
-    float3 nrm = nrmTex.Sample( samp, uv ).xyz * 2.0 - 1.0;
+    float3 nrm = nrmTex.SampleGrad( samp, uv, g.uvDx, g.uvDy ).xyz * 2.0 - 1.0;
   #if NORMAL_MAP_MODE == 2
     nrm.y = -nrm.y;
   #endif
     nrm.xy *= strength;
     nrm = normalize( nrm );
 #endif
-    return normalize( mul( nrm, CotangentFrame( N, -p, uv ) ) );
+    return normalize( mul( nrm, CotangentFrame( N, g ) ) );
 }
 
 // Builds a TBN from a precomputed (MikkTSpace) vertex tangent. tangent.w is the bitangent handedness sign.
@@ -552,14 +614,14 @@ float3x3 TangentFrameExplicit( float3 N, float3 T, float sign )
 // derivative CotangentFrame when the tangent is absent/degenerate (e.g. quad marks, VOBs, skeletals — none
 // of which carry a packed tangent) — mirrors Toolbox.h's tangent-taking perturb_normal overload exactly,
 // including its dot(T,T) < 0.25 threshold for "no real tangent here".
-float3 PerturbNormal( float3 N, float3 p, float4 vertexTangent, Texture2D nrmTex, float2 uv, SamplerState samp, float strength = 1.0 )
+float3 PerturbNormal( float3 N, SurfGrad g, float4 vertexTangent, Texture2D nrmTex, float2 uv, SamplerState samp, float strength = 1.0 )
 {
-    // The tangent test is per pixel, so the derivative frame is built outside it: ddx/ddy in a branch
-    // that splits a quad read inactive lanes and give garbage normals (dark dots along the threshold).
-    float3x3 derivFrame = CotangentFrame( N, -p, uv );
+    // The gradients come in from the caller (taken before any per-pixel branch: ddx/ddy in a branch that
+    // splits a quad read inactive lanes and give garbage normals, dark dots along the threshold).
+    float3x3 derivFrame = CotangentFrame( N, g );
 
 #if NORMAL_MAP_RESTORE_Z == 1
-    float2 nxy = nrmTex.Sample( samp, uv ).xy * 2.0 - 1.0;
+    float2 nxy = nrmTex.SampleGrad( samp, uv, g.uvDx, g.uvDy ).xy * 2.0 - 1.0;
   #if NORMAL_MAP_MODE == 2
     nxy.y = -nxy.y;
   #endif
@@ -567,7 +629,7 @@ float3 PerturbNormal( float3 N, float3 p, float4 vertexTangent, Texture2D nrmTex
     float  nz  = sqrt( saturate( 1.0 - dot( nxy, nxy ) ) );
     float3 nrm = normalize( float3( nxy, nz ) );
 #else
-    float3 nrm = nrmTex.Sample( samp, uv ).xyz * 2.0 - 1.0;
+    float3 nrm = nrmTex.SampleGrad( samp, uv, g.uvDx, g.uvDy ).xyz * 2.0 - 1.0;
   #if NORMAL_MAP_MODE == 2
     nrm.y = -nrm.y;
   #endif
@@ -621,6 +683,15 @@ float3 ApplyBacklitVegetation( float3 lit, uint backlitClass, float3 albedo, flo
     return thin > 0.5 ? max( lit, transmission ) : lit + transmission;
 }
 
+#include "DDGISample.hlsl"
+
+// Distance fog's colour plus the probes' local light along the view ray (Fog Glow); f is the fog amount
+float3 FogProbeLight( float3 wpos, float3 camPos, float f )
+{
+    [branch] if ( f <= 0.003 || DdgiIrradianceIndex == 0u || GiFogGlow <= 0.0 ) return 0.0;
+    return DdgiFogLight( DdgiVolumeFromCB(), camPos, wpos, DdgiFlatAmbient(), smp ) * ( DdgiIntensity * GiFogGlow );
+}
+
 // PBR sun lighting (matches DX11 lighting mix and ground/vertex lighting modulation)
 float3 ComputeSunLightingPBR( float3 wpos, float3 N, float3 albedo, float vertLighting, float shadow,
                               float roughness, float metallic, float ao, float ssao, float sunSpecScale = 1.0,
@@ -638,19 +709,58 @@ float3 ComputeSunLightingPBR( float3 wpos, float3 N, float3 albedo, float vertLi
     // Indirect (ambient) term. The flat floor is D3D11's formula (PS_DS_AtmosphericScattering.hlsl litPixel)
     // and the whole ambient when the sky IBL is off; the IBL's scale arrives premultiplied in SkyIblIntensity
     // (see UploadSkyIblConstants), so it deliberately does not apply AmbientStrength.
-    float3 ambientSun = albedo * AmbientStrength * sunLum * shadowAO * ssao;
+    // Under cover (occlusion map) the flat term stops following the sun: the clock halves AmbientStrength after
+    // dusk and swaps the sun colour for the moon's, and neither reaches into a roofed room or a cave, which
+    // should read the same at noon and midnight. IndoorAmbientStrength is the night level, and cover never
+    // brightens a spot past the open sky around it.
+    float geoVis = SampleSkyVisibility( wpos, N );
+    float flatAmbient = AmbientStrength * sunLum;
+    if ( geoVis >= 0.0 ) flatAmbient = lerp( min( IndoorAmbientStrength, flatAmbient ), flatAmbient, geoVis );
+    float3 ambientSun = albedo * flatAmbient * shadowAO * ssao;
+    float skyVis = 0.0;
     [branch]
     if ( SkySpecularIndex != 0xFFFFFFFFu )
     {
         // The IBL is open-sky radiance: where the sky is blocked, hand over to the flat (D3D11) ambient instead
         // of letting sky colour into caves and houses. Geometry from the occlusion map, capped by the baked
         // vertex light (NPCs, grass and decals pass vertLighting = 1, so the map is all they have).
-        float skyVis = lerp( 1.0, vertLighting, SkyOccStrength );
-        float geoVis = SampleSkyVisibility( wpos, N );
+        skyVis = lerp( 1.0, vertLighting, SkyOccStrength );
         if ( geoVis >= 0.0 ) skyVis = min( skyVis, geoVis );
         [branch]
         if ( skyVis > 0.0 )
             ambientSun = lerp( ambientSun, EvaluateSkyIBL( N, V, albedo, roughness, metallic, shadowAO * ssao ), skyVis );
+    }
+
+    // Probe-volume GI: its traced irradiance replaces the diffuse ambient (sky occlusion included); the sky
+    // cube still supplies the specular. Outside the volume the ambient above stays. Where the probes come out
+    // darker than the old ambient, they may only take DdgiMaxDarkening (GI Contrast) of it away: the game's
+    // art is lit for that ambient, so the probes add occlusion and bounce rather than relight it.
+    // Reflections: the probes know how much open sky lies toward R, so the sky only shows where it can be
+    // seen; elsewhere the surface reflects the probe-lit surroundings (a torchlit room, not a blue sky).
+    [branch]
+    if ( DdgiIrradianceIndex != 0u )
+    {
+        float ddgiWeight;
+        float4 towardR;
+        float3 irr = DdgiSample( DdgiVolumeFromCB(), wpos, N, V, reflect( -V, N ), true, smp, ddgiWeight, towardR );
+        [branch]
+        if ( ddgiWeight > 0.0 )
+        {
+            const float3 lumW = float3( 0.2126, 0.7152, 0.0722 );
+            float irrLum = dot( irr, lumW );
+            irr = max( irrLum + ( irr - irrLum ) * DdgiSaturation, 0.0 );   // GI Saturation
+            float rLum = dot( towardR.rgb, lumW );
+            float3 roomR = max( rLum + ( towardR.rgb - rLum ) * DdgiSaturation, 0.0 ) * DdgiIntensity;
+            float3 indirect = irr * DdgiIntensity * albedo * DiffuseKd( albedo, metallic ) * ( shadowAO * ssao );
+            indirect += roomR * SpecularEnvWeight( N, V, albedo, roughness, metallic, shadowAO * ssao ) * ( 1.0 - towardR.a );
+            if ( SkySpecularIndex != 0xFFFFFFFFu && towardR.a > 0.0 )
+                indirect += EvaluateSkySpecular( N, V, albedo, roughness, metallic, shadowAO * ssao ) * ( SkyIblIntensity * towardR.a );
+            float floorLum = dot( ambientSun, lumW ) * ( 1.0 - DdgiMaxDarkening );
+            float indirectLum = dot( indirect, lumW );
+            if ( indirectLum < floorLum )
+                indirect = indirectLum > 1e-5 ? indirect * ( floorLum / indirectLum ) : ambientSun * ( 1.0 - DdgiMaxDarkening );
+            ambientSun = lerp( ambientSun, indirect, ddgiWeight );
+        }
     }
 
     // Direct Sun term. PBR_DirectLighting saturates dot(N,L) and folds it in ONCE itself (see its final
@@ -707,7 +817,7 @@ void ApplyTiledLight( uint lightIndex, float3 wpos, float3 N, float3 V, float3 a
     float dist = length( dir );
     float range = L.Range * rangeScale;
     if ( dist >= range ) return;
-    dir /= dist;
+    dir /= max( dist, 1e-4 );   // a light sitting exactly on the surface would divide by zero (NaN)
     float nd  = saturate( 1.0 - dist / range );
     float falloff = nd * ( nd * 0.2 + 0.8 );   // PLS_ComputeRangeFalloff
     // Color.w = PointLightSpecularScale: static "atmospheric" fill lights get no material highlight (phantom lamps).
@@ -901,6 +1011,9 @@ bool SsrProjectToPrevUV( float3 posWS, out float2 uv, out float rawDepth )
 float3 EvaluateOpaqueSSR( float3 wpos, float3 N, float3 V, float roughness, out float confidence )
 {
     confidence = 0.0;
+#if !FEAT_OPAQUE_SSR
+    return float3( 0.0, 0.0, 0.0 );
+#else
     uint maxSteps = SsrPrevColorIndex >> kSsrStepsShift;
     if ( maxSteps == 0 || roughness > kSsrOpaqueRoughnessGate ) return float3( 0.0, 0.0, 0.0 );
     uint refineSteps = SsrPrevDepthIndex >> kSsrStepsShift;
@@ -985,4 +1098,5 @@ float3 EvaluateOpaqueSSR( float3 wpos, float3 N, float3 V, float roughness, out 
         prevLinPos = linPos;
     }
     return float3( 0.0, 0.0, 0.0 );
+#endif
 }

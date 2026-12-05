@@ -129,7 +129,14 @@ public:
     /** Called when the game wants to render a new frame */
     XRESULT OnBeginFrame() override;
 
+    /** True while the DXGI swapchain owns the output in exclusive fullscreen. */
+    bool IsExclusiveFullscreen() override {
+        BOOL fullscreen = FALSE;
+        return SwapChain.Get() && SUCCEEDED( SwapChain->GetFullscreenState( &fullscreen, nullptr ) ) && fullscreen;
+    }
+
     XRESULT TriggerResize( INT2 resolution ) override {
+        SetPreferredResolution( resolution );
         m_NewResolution = resolution;
         return XR_SUCCESS;
     }
@@ -321,6 +328,7 @@ public:
     /** Draws everything around the given position */
     void ShadowPass_DrawWorldMesh_Indirect( const std::vector<WorldMeshSectionInfo*>& visibleSections, const Frustum* cullingFrustum = nullptr );
     void ShadowPass_DrawWorldMesh( const std::vector<WorldMeshSectionInfo*>& visibleSections, const Frustum* cullingFrustum = nullptr );
+    bool ShadowPass_DrawSunBlockers( const std::vector<WorldMeshInfo*>& sunBlockers );
 
     void XM_CALLCONV DrawWorldAroundForWorldShadow( FXMVECTOR position, float sectionRange, const RenderShadowmapsParams& params );
     void DrawVegetationGeometryPass(const std::list<GVegetationBox*>& vegetationBoxes);
@@ -590,6 +598,10 @@ protected:
     unsigned int m_TransparencyFogFrame = 0xFFFFFFFF;
     // DummyShadowCubemapTexture moved into ShadowMaps
     std::unique_ptr<D3D11ShadowMap> ShadowMaps;
+public:
+    void WaitForVobReaders() override;
+    void OnMaterialInfoDeleted() override { m_LastMaterialInfo = nullptr; }
+protected:
 
     /** Deferred renderer (GBuffer pass, lighting pass, shader selection) */
     std::unique_ptr<D3D11DeferredRenderer> DeferredRenderer;

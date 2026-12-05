@@ -6,9 +6,15 @@
 #include "BaseGraphicsEngine.h"
 #include <algorithm>
 #include "zSTRING.h"
+#include "AutomationInput.h"
+#include "RHI/GpuDebug.h"
 
 class zCOption {
 public:
+
+    /** The game's texture cache lives in our 32-bit address space. D3D12 GPU-based validation needs well over a
+        gigabyte of it, so the cache gives some back while GBV is on. */
+    static unsigned long TexCacheSizeMaxBytes() { return GpuDebug::D3D12Gbv() ? 256000000ul : 1000000000ul; }
 
     /** Hooks the functions of this Class */
     static void Hook() {
@@ -88,8 +94,11 @@ public:
             Engine::GAPI->SetIntParamFromConfig( "zWaterAniEnabled", 0 );
             return 0; // Disable water animations
         } else if ( _stricmp( var, "zStartupWindowed" ) == 0 ) {
-            Engine::GAPI->SetIntParamFromConfig( "zStartupWindowed", r );
+            // An automation run never takes the display over in exclusive fullscreen.
+            Engine::GAPI->SetIntParamFromConfig( "zStartupWindowed", AutomationInput::IsActive() ? 1 : r );
             return 1;
+        } else if ( AutomationInput::IsActive() && ( _stricmp( var, "musicEnabled" ) == 0 || _stricmp( var, "soundEnabled" ) == 0 ) ) {
+            return 0; // Automation runs are silent
         } else if ( _stricmp( var, "gameAbnormalExit" ) == 0 ) {
 #ifndef PUBLIC_RELEASE
             // No VDFS bullshit when testing
@@ -106,8 +115,10 @@ public:
         BaseGraphicsEngine* engine = Engine::GraphicsEngine;
         // TODO: Make Option checkable
         // Logging::Inf( "Reading Gothic-Config: {}", var );
-        if ( !engine ) {
-            Logging::Wrn( "ENGINE wasn't initialized yet! WTF! - Reading Gothic-Config: {}", var );
+        // Gothic reads a few options (PATCHVERSION, gameStarts) before the renderer exists, which is fine: only the
+        // fullscreen resolution below needs it, and without it that falls back to Gothic's own value.
+        if ( !engine && ( _stricmp( var, "zVidResFullscreenX" ) == 0 || _stricmp( var, "zVidResFullscreenY" ) == 0 ) ) {
+            Logging::Wrn( "Gothic read {} before the renderer existed; it gets the value from Gothic.ini.", var );
         }
 
         static bool once = false;
@@ -118,7 +129,7 @@ public:
             Logging::Inf( "Forcing zVidResFullscreenBPP = 32" );
             Logging::Inf( "Forcing zTexMaxSize = 16384" );
             Logging::Inf( "Forcing zTexCacheOutTimeMSec = 9120000" ); // G2A Engine default: 240000
-            Logging::Inf( "Forcing zTexCacheSizeMaxBytes = 1000000000" ); // G2A Engine default: 32 MB (not MiB)
+            Logging::Inf( "Forcing zTexCacheSizeMaxBytes = {}", TexCacheSizeMaxBytes() ); // G2A Engine default: 32 MB (not MiB)
             Logging::Inf( "Forcing zSndCacheOutTimeMSec = 10000" ); // G2A Engine default: 10000
             Logging::Inf( "Forcing zSndCacheSizeMaxBytes = 40000000" ); // G2A Engine default: 20 MB (not MiB)
         }
@@ -140,7 +151,7 @@ public:
         {
             return 9120000;
         } else if ( _stricmp( var, "zTexCacheSizeMaxBytes" ) == 0 ) {
-            return 1000000000;
+            return TexCacheSizeMaxBytes();
         } else if ( _stricmp( var, "zSndCacheOutTimeMSec" ) == 0 ) {
             return 10000;
         } else if ( _stricmp( var, "zSndCacheSizeMaxBytes" ) == 0 ) {
@@ -161,7 +172,7 @@ public:
         {
             return 9120000;
         } else if ( _stricmp( var, "zTexCacheSizeMaxBytes" ) == 0 ) {
-            return 1000000000;
+            return TexCacheSizeMaxBytes();
         } else if ( _stricmp( var, "zSndCacheOutTimeMSec" ) == 0 ) {
             return 10000;
         } else if ( _stricmp( var, "zSndCacheSizeMaxBytes" ) == 0 ) {
@@ -191,6 +202,8 @@ public:
             return 0.10f;
         } else if ( _stricmp( var, "ZNEARVALUE" ) == 0 ) {
             return 1.0f; // We do most of the rendering anyways. tell gothic we have a float -32 depth buffer.
+        } else if ( AutomationInput::IsActive() && ( _stricmp( var, "soundVolume" ) == 0 || _stricmp( var, "musicVolume" ) == 0 ) ) {
+            return 0.0f; // Automation runs are silent
         }
         
         return HookedFunctions::OriginalFunctions.original_zCOptionReadReal(thisptr, section, var, def);

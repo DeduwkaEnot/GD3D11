@@ -24,6 +24,38 @@ struct FpsLimiter;
 struct UIVertex2D;
 struct UIBatch2D;
 struct UIItemFrame;
+class GVegetationBox;
+
+/** What the visibility buffer saw under a pixel, resolved to the editor's objects (BaseGraphicsEngine::PickVisibilityBuffer).
+    Exactly one of the object pointers is set for a resolved hit; Kind None with Valid set means the pixel shows
+    nothing the visibility buffer records (sky, water, particles). */
+struct VisPickHit {
+    enum class EKind { None, WorldMesh, Vob, Skeletal, Vegetation };
+    bool Valid = false;            // false: no result yet (first frames) or the backend has no visibility buffer
+    EKind Kind = EKind::None;
+    DirectX::XMFLOAT3 Position = {};   // world position from the depth buffer
+    MeshInfo* Mesh = nullptr;          // world mesh, or the VOB's mesh under the pixel
+    zCMaterial* Material = nullptr;
+    bool HasTriangle = false;          // world meshes only
+    DirectX::XMFLOAT3 Triangle[3] = {};
+    VobInfo* Vob = nullptr;
+    SkeletalVobInfo* SkeletalVob = nullptr;
+    GVegetationBox* VegetationBox = nullptr;
+    int X = -1, Y = -1;                // the pixel this result is for
+};
+
+/** What the editor outlines on screen (BaseGraphicsEngine::SetEditorHighlight): the selection and what the
+    cursor is over. At most one pointer per entry is set; an empty entry outlines nothing. */
+struct EditorHighlight {
+    struct Item {
+        MeshInfo* WorldMesh = nullptr;
+        VobInfo* Vob = nullptr;
+        SkeletalVobInfo* SkeletalVob = nullptr;
+        bool Empty() const { return !WorldMesh && !Vob && !SkeletalVob; }
+    };
+    Item Selected;
+    Item Hovered;
+};
 
 static void UpdateShouldBlockGameInput();
 
@@ -248,6 +280,13 @@ public:
     virtual void OnLoadWorld() {}
     /** Every VobInfo and visual is about to be deleted (GothicAPI::ResetVobs), without per-vob notifications. */
     virtual void OnVobsReset() {}
+    /** Blocks until no background job is walking our vob containers (threaded shadow-cascade culling reads the
+        BSP leaf lists, DynamicallyAddedVobs and the VobInfos in them). Main thread, before any of those change. */
+    virtual void WaitForVobReaders() {}
+    /** Entries of the world sections' mesh maps were moved or erased (editor texture suppression). */
+    virtual void OnWorldMeshesChanged() {}
+    /** A MaterialInfo is about to be deleted: drop any cached pointer to one (e.g. the last bound). */
+    virtual void OnMaterialInfoDeleted() {}
     /** The world sections and the wrapped world mesh are about to be deleted (GothicAPI::ResetWorld). */
     virtual void OnWorldMeshReset() {}
 
@@ -378,6 +417,10 @@ public:
     virtual void OnMeshInfoDestroyed( MeshInfo* mesh ) {}
     /** Same contract as OnMeshInfoDestroyed, for SkeletalMeshInfo::~SkeletalMeshInfo(). */
     virtual void OnSkeletalMeshInfoDestroyed( SkeletalMeshInfo* mesh ) {}
+    /** Called first thing in MeshVisualInfo::~MeshVisualInfo(), before its meshes are freed. Same contract as
+        OnMeshInfoDestroyed, for backends that keep raw MeshVisualInfo* pointers around (D3D12's VOB arena
+        retry list for visuals whose extraction hasn't finished yet). Any thread. */
+    virtual void OnMeshVisualInfoDestroyed( MeshVisualInfo* visual ) {}
 
     /** Reloads shaders */
     virtual XRESULT ReloadShaders( ShaderCategory categories = ShaderCategory::All ) { return XR_SUCCESS; }
@@ -412,6 +455,14 @@ public:
     /** An inventory preview is about to draw this visual; D3D12 moves it into its VOB arena. */
     virtual void OnInventoryVisualUsed( MeshVisualInfo* visual ) {}
 
+    /** Asks for the object under backbuffer pixel (x, y) and returns the newest answer, which is a few frames behind
+        the request (out.X/out.Y say which pixel it is for). False when the backend cannot pick this way (no
+        visibility buffer), so the caller falls back to CPU ray casts. Keep calling it every frame while picking. */
+    virtual bool PickVisibilityBuffer( int x, int y, VisPickHit& out ) { return false; }
+    /** The editor, every frame it is open: outline these on screen with their edges, from the visibility buffer.
+        False when the backend cannot (no visibility buffer); then the editor draws its own line overlays. */
+    virtual bool SetEditorHighlight( const EditorHighlight& highlight ) { return false; }
+
     /** Union's font-scaling plugins set this through the ddraw export of the same name. Backend-neutral so
         every renderer's DrawString scales its glyphs by it. Returns the previous value. */
     float UpdateCustomFontMultiplierFontRendering( float multiplier ) {
@@ -441,10 +492,11 @@ public:
 
     /** Common SetWindow() bring-up, called once per process by each backend's own SetWindow()
         override (before that override sizes and calls OnResize() itself — sizing sources differ
-        too much between backends to fold in here). Stores hWnd, force-activates the window
-        (foreground/focus dance + closes a stray "Union Splash" window if present), and — outside
-        BUILD_SPACER_NET — clips the cursor to the window and force-hides it. No-op if the output
-        window is already known or hWnd is null. */
+        too much between backends to fold in here). Stores hWnd and hides the window until the first
+        Present (OnOutputPresented shows, activates and focuses it then; a timer reveals it anyway if
+        no frame is ever presented). Spacer builds show and activate it right away. Outside
+        BUILD_SPACER_NET it force-hides the mouse cursor. No-op if the output window is already known
+        or hWnd is null. */
     void CommonSetWindow( HWND hWnd );
 
     /** Applies WS_ / WS_EX_ style bits for windowed vs. borderless/fullscreen-ish modes against
@@ -454,9 +506,41 @@ public:
         slightly differently today. */
     void ApplyWindowStyle( WindowModes windowMode, RECT windowRect, UINT swpFlags = SWP_SHOWWINDOW | SWP_FRAMECHANGED );
 
-    /** Sizes the OS window to the target resolution (borderless when it covers the desktop, else a fixed
-        windowed client area) and tells Gothic about the mode. Used by the flip-model backends (D3D12, Vulkan). */
+    /** Sizes the OS window to the target resolution (borderless when it covers the window's monitor, else a
+        fixed windowed client area) and tells Gothic about the mode. Used by the flip-model backends (D3D12, Vulkan). */
     void ResizeOutputWindow( INT2 size );
+
+    /** Places the output window on the monitor it is on: borderless covers that monitor, windowed gets a
+        client area of exactly `size`, kept inside the monitor's work area (centered on first placement and
+        when leaving borderless). Records that monitor for UpdateOutputWindow(). */
+    void PlaceOutputWindow( INT2 size, bool borderless );
+
+    /** Full rect (rcMonitor) and work area of the monitor the output window is mostly on; the primary
+        monitor while there is no window yet. Physical pixels (the process is per-monitor DPI aware). */
+    void GetOutputMonitorRects( RECT& monitorRect, RECT* workRect = nullptr ) const;
+    INT2 GetOutputMonitorSize() const;
+
+    /** A window resolution that fits the output window's monitor: `size` itself, or the monitor's size
+        when `size` is bigger than it on either axis. */
+    INT2 ClampToOutputMonitor( INT2 size ) const;
+
+    /** The resolution the player asked for (ini, -zRes, settings menu). Following the window to a smaller
+        monitor never overwrites it, so the ini keeps the player's choice and a bigger monitor gets it back. */
+    void SetPreferredResolution( INT2 size );
+    INT2 GetPreferredResolution();
+
+    /** Every backend calls this right after a successful swapchain Present. The first one shows the window,
+        which stays hidden from SetWindow() until then so a black, unresponsive window never covers the
+        desktop or eats mouse clicks while the game loads. */
+    void OnOutputPresented();
+    bool IsOutputWindowRevealed() const { return m_OutputWindowRevealed; }
+
+    /** Per-frame window upkeep, called by every backend at the top of its frame before it applies
+        `requestedResolution` (its pending resize): re-acquires Gothic's DirectInput devices after the window
+        became active, and when the window moved to another monitor or the desktop mode changed, retargets
+        `requestedResolution` (follows the monitor when the player's resolution was the full monitor, clamps
+        it down when it no longer fits) or re-fits the window when the resolution stays. */
+    void UpdateOutputWindow( INT2& requestedResolution );
 
     /** zCView::SetMode reflows Gothic's whole view tree, so it only runs when the backbuffer size changed. */
     void ApplyZViewModeIfChanged( INT2 backbufferSize );
@@ -497,6 +581,28 @@ protected:
 
     HWND m_OutputWindow = nullptr;
     bool m_IsWindowActive = false;
+    /** False from SetWindow() until the first Present: the window is kept hidden meanwhile. */
+    bool m_OutputWindowRevealed = false;
+    /** Set by window messages that can move the window to another monitor or change a monitor's mode. */
+    bool m_MonitorCheckPending = false;
+    /** Monitor the window was last placed on, and its size then (see UpdateOutputWindow). */
+    HMONITOR m_OutputMonitor = nullptr;
+    INT2 m_OutputMonitorSize = {};
+    /** See SetPreferredResolution. m_PreferredIsMonitorSize: the choice was the whole monitor (or more),
+        so it follows the monitor both ways. */
+    INT2 m_PreferredResolution = {};
+    bool m_PreferredIsMonitorSize = false;
+    /** Frames left to retry acquiring Gothic's DirectInput devices after the window became active. */
+    int m_InputAcquireFramesLeft = 0;
+
+    /** Shows and activates the window (once). Called by the first Present, or by a timeout fallback. */
+    void RevealOutputWindow();
+    /** Brings the output window to the foreground and gives it keyboard focus. */
+    void ForceActivateOutputWindow();
+    /** Acquires Gothic's DirectInput keyboard/mouse (those Gothic has enabled). True once all succeeded. */
+    bool ReacquireGameInput();
+    /** Exclusive fullscreen owns the display mode; monitor following stays out of its way. */
+    virtual bool IsExclusiveFullscreen() { return false; }
     INT2 m_NewResolution = {};
     /** Resolution zCView::SetMode was last handed (see ApplyZViewModeIfChanged). */
     INT2 m_AppliedZViewMode = {};

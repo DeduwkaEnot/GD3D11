@@ -245,6 +245,7 @@ namespace VulkanRhi {
         bool m_InIndirect = false;     // draws replayed by ExecuteIndirect count as its time
         int64_t m_UntimedTicks = 0;
         bool m_LoggedIndirect = false;
+        bool m_LoggedDgcFallback = false;
         bool m_LoggedBinding = false;
     };
 
@@ -561,7 +562,7 @@ namespace VulkanRhi {
             switch ( p.Kind ) {
             case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
                 if ( p.PushOffset != RootSignatureImpl::kNoPush ) {
-                    vkCmdPushConstants( m_Cmd, rs->m_Layout, p.PushStages, p.PushOffset, p.ConstDwords * 4, &b.Consts[p.ConstOffset] );
+                    vkCmdPushConstants( m_Cmd, rs->m_Layout, p.PushCmdStages, p.PushOffset, p.ConstDwords * 4, &b.Consts[p.ConstOffset] );
                     ++m_Stats.PushConstants;
                     if ( !( b.Pso->m_UboFallback & ( 1u << i ) ) ) break;
                 }
@@ -714,7 +715,9 @@ namespace VulkanRhi {
         if ( m_ScissorDirty ) { vkCmdSetScissor( m_Cmd, 0, 1, &m_Scissor ); m_ScissorDirty = false; }
         if ( m_TopologyDirty ) { vkCmdSetPrimitiveTopology( m_Cmd, TopologyOf( m_Topology ) ); m_TopologyDirty = false; }
 
-        if ( m_VbDirtyMask ) {
+        // A pipeline without vertex bindings has no dynamic stride, and setting strides under it is invalid
+        // (VUID-vkCmdDraw-None-08608); the buffers stay dirty for the next pipeline that reads them.
+        if ( m_VbDirtyMask && ( !pso || pso->m_DynamicStride ) ) {
             for ( uint32_t slot = 0; slot < kMaxVertexBuffers; ++slot ) {
                 if ( !( m_VbDirtyMask & ( 1u << slot ) ) ) continue;
                 VkDeviceSize offset = 0;
@@ -827,6 +830,16 @@ namespace VulkanRhi {
         // The layout's tokens target the signature's root signature; D3D12 requires the bound one to match anyway.
         if ( !maxCount || m_Gfx.RootSig != s.m_RootSig.Get() || !m_Gfx.Pso || !args->m_DeviceAddress
             || ( count && !count->m_DeviceAddress ) || argOffset >= args->m_Size ) {
+            return false;
+        }
+        // Tokens only write push constants. A stage that still reads one of them as a uniform buffer (a block the
+        // SPIR-V rewrite couldn't lower) would draw with stale values: replay those on the CPU instead.
+        if ( m_Gfx.Pso->m_UboFallback & s.m_ConstantParams ) {
+            if ( !m_LoggedDgcFallback ) {
+                m_LoggedDgcFallback = true;
+                Logging::Inf( "Vulkan: ExecuteIndirect replays on the CPU where a shader reads its root constants as uniform buffers "
+                    "(parameters 0x{:x}).", m_Gfx.Pso->m_UboFallback & s.m_ConstantParams );
+            }
             return false;
         }
         const UINT64 fits = ( args->m_Size - argOffset ) / s.m_Stride;

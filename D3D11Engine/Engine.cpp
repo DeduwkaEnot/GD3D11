@@ -3,12 +3,14 @@
 #include "GothicAPI.h"
 #include "D3D11GraphicsEngine.h"
 #include "HookExceptionFilter.h"
+#include "LifetimeDebug.h"
 #include "ThreadPool.h"
 #include "ImGuiShim.h"
 #include "D3D12Engine/D3D12Device.h"
 #include "D3D12Engine/D3D12GraphicsEngine.h"
 #include "SqliteBlobStore.h"
 #include "Toolbox.h"
+#include "AutomationInput.h"
 #include "D3D7/MyDirectDrawSurface7.h"
 #include "D3D7/MyDirect3DVertexBuffer7.h"
 
@@ -72,6 +74,7 @@ namespace Engine {
     /** Creates main graphics engine */
     void CreateGraphicsEngine() {
         Logging::Inf( "Creating Main graphics engine" );
+        AutomationInput::Init();
 
         // Backend selection. D3D11 is the default and the fallback for both D3D12 and Vulkan.
         GraphicsEngine = nullptr;
@@ -148,6 +151,7 @@ namespace Engine {
 
         Logging::Inf( "Loading modules for stacktracer" );
         InitCrashStackWalker();
+        LifetimeDebug::LogActiveSwitches();
 
         Logging::Inf( "Initializing GothicAPI" );
 
@@ -228,7 +232,21 @@ namespace Engine {
         FlushPersistentState();
     }
 
+    void OnGameManagerDone() {
+        static std::atomic_bool s_released;
+        if ( s_released.exchange( true ) ) return;
+        if ( !GAPI || !GraphicsEngine || GetCurrentThreadId() != GAPI->GetMainThreadID() ) return;
+
+        // A zCObject whose last reference is ours gets deleted right here, while its class-def still exists.
+        Logging::Inf( "Releasing engine objects before the game exits" );
+        GAPI->PrepareShutdown();
+    }
+
     void OnProcessExit( UINT exitCode ) {
+        // exit() has already run the game's static destructors: whatever references are still held (Done
+        // never ran, a worker called exit, objects the D3D12 point shadows hold) must not be released now.
+        zCObject_DisableReleasesForExit();
+
         static std::atomic_bool s_exiting;
         if ( s_exiting.exchange( true ) ) return;
 

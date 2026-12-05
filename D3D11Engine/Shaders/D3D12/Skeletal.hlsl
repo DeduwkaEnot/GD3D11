@@ -41,6 +41,11 @@ float4 SampleSkelDiffuse( float2 uv )
     Texture2D difTex = GD_HEAP( DiffuseSlot( MatDiffuseIndex ) );
     return difTex.Sample( smp, uv );
 }
+float4 SampleSkelDiffuse( float2 uv, SurfGrad g )
+{
+    Texture2D difTex = GD_HEAP_MAT( DiffuseSlot( MatDiffuseIndex ) );
+    return difTex.SampleGrad( smp, uv, g.uvDx, g.uvDy );
+}
 TextureCubeArray        PointShadowCubes : register(t5);   // point-light shadow cubes (P2.10d), R16 linear depth
 // Simple-SSAO mask (bindless, set once per frame — see D3D12GraphicsEngine::RenderSSAO/m_ActiveAOMaskSrvSlot).
 // b8, not b7: b7 is GhostCB below, read only by the separate GhostSkeletal root sig/PSO (PSGhost), not PSMain.
@@ -79,8 +84,40 @@ struct VS_POSED_IN
 };
 struct VS_OUT { float4 clip : SV_POSITION; float2 uv : TEXCOORD0; float4 col : TEXCOORD1; float fogDist : TEXCOORD2; float3 wpos : TEXCOORD3; float3 wnrm : TEXCOORD4; };
 
-VS_OUT VSMain( VS_POSED_IN i )
+// VERTEX_PULL: the posed-stream VS entry points take only SV_VertexID and read the streams SkinVertices.hlsl wrote
+// (include/SkinnedVertexPull.hlsl); the body below each entry is shared with the input-assembler variant.
+// b11 = stream-table base, b10.y (SkelVertexBase) = the draw's first posed vertex.
+#ifdef VERTEX_PULL
+#include "include/SkinnedVertexPull.hlsl"
+cbuffer SkelPullCB : register(b11) { uint SkelStreamBase; };
+struct VS_POSED_ENTRY_IN { uint vid : SV_VertexID; };
+typedef VS_POSED_ENTRY_IN VS_POSED_DEPTH_ENTRY_IN;
+VS_POSED_IN FetchPosed( VS_POSED_ENTRY_IN e )
 {
+    const uint v = e.vid + SkelVertexBase;
+    VS_POSED_IN i;
+    LoadPosUv( PosedPosUvVb( SkelStreamBase ), VF_POSED, v, i.pos, i.uv );
+    const ByteAddressBuffer nrmPrev = PosedNrmPrevVb( SkelStreamBase );
+    i.nrm = LoadPosedOct( nrmPrev, v );
+    i.prevPos = LoadPosedPrevPos( nrmPrev, v );
+    return i;
+}
+VS_POSED_DEPTH_IN FetchPosedDepth( VS_POSED_DEPTH_ENTRY_IN e )
+{
+    VS_POSED_DEPTH_IN i;
+    LoadPosUv( PosedPosUvVb( SkelStreamBase ), VF_POSED, e.vid + SkelVertexBase, i.pos, i.uv );
+    return i;
+}
+#else
+typedef VS_POSED_IN VS_POSED_ENTRY_IN;
+typedef VS_POSED_DEPTH_IN VS_POSED_DEPTH_ENTRY_IN;
+VS_POSED_IN FetchPosed( VS_POSED_ENTRY_IN e ) { return e; }
+VS_POSED_DEPTH_IN FetchPosedDepth( VS_POSED_DEPTH_ENTRY_IN e ) { return e; }
+#endif
+
+VS_OUT VSMain( VS_POSED_ENTRY_IN e )
+{
+    const VS_POSED_IN i = FetchPosed( e );
     VS_OUT o;
     o.clip = mul( float4( i.pos, 1.0 ), ViewProj );
     o.uv  = i.uv;
@@ -91,21 +128,26 @@ VS_OUT VSMain( VS_POSED_IN i )
     return o;
 }
 
-float4 PSMain( VS_OUT i ) : SV_TARGET
+// The skinned-mesh shading. i.uv comes in before the material scroll; g holds the screen gradients of the scrolled
+// uv and of i.wpos. No implicit derivatives in here: the visibility-buffer resolve calls it with analytic ones, and
+// defines SHADE_SKEL_NO_CLIP: its pixels passed the prepass's alpha test already.
+float4 ShadeSkeletal( VS_OUT i, SurfGrad g )
 {
     const MaterialFxEntry fx = LoadMaterialFx( MatDiffuseIndex );
     i.uv += fx.Scroll;
-    float4 t = SampleSkelDiffuse( i.uv );
+    float4 t = SampleSkelDiffuse( i.uv, g );
+#ifndef SHADE_SKEL_NO_CLIP
     clip( t.a - 0.5 );
+#endif
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
     if ( MatNormalIndex != 0xffffffff )
     {
-        Texture2D nrmTex = GD_HEAP( MatNormalIndex );
-        N = PerturbNormal( N, i.wpos, nrmTex, i.uv, smp );
+        Texture2D nrmTex = GD_HEAP_MAT( MatNormalIndex );
+        N = PerturbNormal( N, g, nrmTex, i.uv, smp );
     }
-    float3 orm = SampleOrm( MatOrmIndex, i.uv );   // AO/Roughness/Metallic, decoded per the material's FxMap layout
-    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, fx, smp ) );
+    float3 orm = SampleOrm( MatOrmIndex, i.uv, g );   // AO/Roughness/Metallic, decoded per the material's FxMap layout
+    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, g, fx, smp ) );
     albedo = DelightDiffuse( albedo );
     float vertLighting = i.col.g;               // ModelColor green (white=1 for NPCs → no baked AO reduction)
     uint2 rtMask = LoadRtShadowMask( i.clip.xy );
@@ -115,6 +157,7 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
     WetSurface wet = ApplySceneWetness( i.wpos, geomN, N, albedo, orm.g );
     float ssao = SampleScreenSpaceAO( i.clip.xy );
     float3 rgb = ComputeSunLightingPBR( i.wpos, N, albedo, vertLighting, shadow, orm.g, orm.b, orm.r, ssao, WetBaseSpecularScale( wet ) );
+    rgb += albedo * ( ( 1.0 - orm.b ) * orm.r * ssao ) * SampleScreenSpaceGI( i.clip.xyz );   // screen-space GI bounce
     rgb *= mad(wet.wetness, 0.8 - 1.0, 1.0);
     rgb = ApplyWetCoat( rgb, wet, i.wpos, shadow, vertLighting, orm.r, ssao );
     rgb += AccumTiledPointLights( i.clip.xyz, i.wpos, N, albedo, orm.g, orm.b, wet, rtMask );   // dynamic point lights on top (PBR)
@@ -127,18 +170,26 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
         float3 ssrFresnel = PBR_FresnelSchlick( saturate( dot( N, V ) ), ssrF0 );
         rgb += ssrColor * ssrConfidence * ssrFresnel;
     }
-    rgb = ApplyEnvMap( rgb, N, V, fx, i.col.g, smp );
+    float3 rDx, rDy;
+    ReflectGrad( g, i.wpos, CamPosWS, N, rDx, rDy );
+    rgb = ApplyEnvMap( rgb, N, V, rDx, rDy, fx, i.col.g, smp );
     rgb *= 1.0f + step( 1.5f, i.col.a );   // focus highlight
     float f = saturate( ( i.fogDist - FogNear ) / max( 1.0, FogFar - FogNear ) );
-    return float4( lerp( rgb, SrgbToLinear( FogColor ), f ), 1.0 );
+    return float4( lerp( rgb, SrgbToLinear( FogColor ) + FogProbeLight( i.wpos, CamPosWS, f ), f ), 1.0 );
+}
+
+float4 PSMain( VS_OUT i ) : SV_TARGET
+{
+    return ShadeSkeletal( i, SurfGradFromQuad( i.uv + LoadMaterialFx( MatDiffuseIndex ).Scroll, i.wpos ) );
 }
 
 // --- Depth-prepass variant (P2.9b-4b: adds skinned NPC/monster meshes to the Forward+ opaque depth prepass) ---
 // Also the CSM caster VS. Reads b0 (+ b6's diffuse index in the PS), NOT fog/light CBs — so it needs no
 // BindFrameLights (no light-loop hang).
 struct VS_DEPTH_OUT { float4 clip : SV_POSITION; float2 uv : TEXCOORD0; };
-VS_DEPTH_OUT VSDepth( VS_POSED_DEPTH_IN i )
+VS_DEPTH_OUT VSDepth( VS_POSED_DEPTH_ENTRY_IN e )
 {
+    const VS_POSED_DEPTH_IN i = FetchPosedDepth( e );
     VS_DEPTH_OUT o;
     o.clip = mul( float4( i.pos, 1.0 ), ViewProj );
     o.uv = i.uv;
@@ -178,8 +229,24 @@ struct VS_SKIN_IN
     uint4  boneIndices    : BONEIDS;
     float4 weights        : WEIGHTS;
 };
-VS_DEPTH_OUT VSGhost( VS_SKIN_IN i )
+// VERTEX_PULL: the raw 76 B arena vertex at SV_VertexID + SkelVertexBase (b10.y), same loader as SkinVertices.hlsl.
+#ifdef VERTEX_PULL
+struct VS_SKIN_ENTRY_IN { uint vid : SV_VertexID; };
+VS_SKIN_IN FetchSkinVertex( VS_SKIN_ENTRY_IN e )
 {
+    const SkelVertexIn v = LoadSkel76( SkelArenaVb( SkelStreamBase ), e.vid + SkelVertexBase );
+    VS_SKIN_IN i;
+    i.pos = v.pos; i.normal = v.normal; i.bindPoseNormal = float3( 0, 0, 0 ); i.uv = v.uv;
+    i.boneIndices = v.bones; i.weights = v.weights;
+    return i;
+}
+#else
+typedef VS_SKIN_IN VS_SKIN_ENTRY_IN;
+VS_SKIN_IN FetchSkinVertex( VS_SKIN_ENTRY_IN e ) { return e; }
+#endif
+VS_DEPTH_OUT VSGhost( VS_SKIN_ENTRY_IN e )
+{
+    const VS_SKIN_IN i = FetchSkinVertex( e );
     const SkeletalInstance inst = LoadSkelInstance();
     float3 skinnedPos, skinnedNormal;
     SkinVertex( i.pos, i.normal, i.boneIndices, i.weights, inst.BoneRow, skinnedPos, skinnedNormal );
@@ -214,22 +281,29 @@ struct VS_GBUF_OUT
     float3 wnrm     : TEXCOORD1;
     float4 currClip : TEXCOORD2;
     float4 prevClip : TEXCOORD3;
+    nointerpolation uint drawKey : TEXCOORD4;
 };
 
-VS_GBUF_OUT VSDepthGBuf( VS_POSED_IN i )
+VS_GBUF_OUT VSDepthGBuf( VS_POSED_ENTRY_IN e )
 {
+    const VS_POSED_IN i = FetchPosed( e );
     VS_GBUF_OUT o;
     o.clip     = mul( float4( i.pos, 1.0 ), ViewProj );
     o.uv       = i.uv;
     o.wnrm     = DecodeOctNormalMV( i.nrm );
+#ifdef GBUF_NO_VELOCITY
+    o.currClip = 0.0; o.prevClip = 0.0;
+#else
     o.currClip = mul( float4( i.pos, 1.0 ), UnjitteredViewProj );
     o.prevClip = mul( float4( i.prevPos, 1.0 ), PrevViewProj );
+#endif
+    o.drawKey  = SkelDrawKey;
     return o;
 }
 
-GBUF_OUT PSDepthClipGBuf( VS_GBUF_OUT i )
+GBUF_OUT PSDepthClipGBuf( VS_GBUF_OUT i, uint prim : SV_PrimitiveID )
 {
     i.uv = TexAniUv( i.uv, MatDiffuseIndex );
     clip( SampleSkelDiffuse( i.uv ).a - 0.5 );   // identical cutout to PSDepthClip
-    return MakeGBufOut( i.currClip, i.prevClip, i.wnrm );
+    return MakeGBufOut( i.currClip, i.prevClip, i.wnrm, VisPack( i.drawKey, prim ) );
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pch.h"
+#include <atomic>
 #include "AlignedAllocator.h"
 #include "Frustum.h"
 #include "GothicGraphicsState.h"
@@ -142,6 +143,7 @@ struct BspInfo {
         OcclusionInfo.LastCameraClipType = ZTCAM_CLIPTYPE_OUT;
 
         OcclusionInfo.NodeMesh = nullptr;
+        ExpandedBBox = {};
     }
 
     BspInfo( BspInfo&& other ) noexcept {
@@ -160,6 +162,7 @@ struct BspInfo {
         OriginalNode = other.OriginalNode;
         Front = other.Front;
         Back = other.Back;
+        ExpandedBBox = other.ExpandedBBox;
     }
 
     BspInfo( const BspInfo& ) = delete;
@@ -204,6 +207,14 @@ struct BspInfo {
     zCBspBase* OriginalNode;
     BspInfo* Front;
     BspInfo* Back;
+
+    /** OriginalNode->BBox3D grown by everything the subtree holds: the boxes of its static VOBs (Vobs,
+        SmallVobs, IndoorVobs, Mobs) and the range spheres of its static lights; for an inner node, the union
+        of both children's ExpandedBBox. Gothic's leaf box only spans the leaf's polygons, so a tall tree
+        standing on a flat ground leaf sticks far out of it, and looking up at the sky culled the tree
+        together with the ground. Built once at world load (BuildBspVobMapCacheHelper); VOBs that move
+        afterwards leave their leaf for DynamicallyAddedVobs, so a stale box is only ever too large. */
+    zTBBox3D ExpandedBBox;
 };
 
 /** Pre-built linear cache of all BSP leaf bounding boxes for SIMD-accelerated frustum culling.
@@ -233,7 +244,10 @@ struct CameraReplacement {
 };
 
 /** Version of this struct */
-const int MATERIALINFO_VERSION = 6;
+const int MATERIALINFO_VERSION = 7;
+
+/** Bumped whenever the editor changes a MaterialInfo; the D3D12 backend re-resolves material slots on change. */
+inline std::atomic<uint32_t> g_MaterialInfoEpoch{ 0 };
 
 struct MaterialInfo {
     enum EMaterialType {
@@ -243,6 +257,13 @@ struct MaterialInfo {
         MT_Portal,
         MT_WaterfallFoam,
         MT_FullAlpha, // why does this exist "NW_MISC_FULLALPHA_01" ?? This is just a block of nothing
+        /** World material named SUN_BLOCKER*: an untextured shell the level designers wrap around interiors to
+            keep the sun out. Drawn like an MT_None surface, but its faces point either way (often one layer
+            only), so it casts the sun from both sides: the cascades draw it without face culling and DDGI takes a
+            back-face hit on it as a wall, not as "probe inside". The rain/sky-visibility map draws
+            it two-sided too. Like any non-MT_None material it stays out of the static-light far field and D3D11's
+            point-light shadows. */
+        MT_SunBlocker,
     };
 
     MaterialInfo() :
@@ -275,6 +296,8 @@ struct MaterialInfo {
         float NormalmapStrength;
         float DisplacementFactor;
         float4 Color;
+        float Roughness;        // D3D12/Vulkan: < 0 = none, else override for materials without an _FX/_ORM map
+        float Pad[3];
 
         void SetDefault() {
             // -- Defaults for NON Normalmapped, NON FX-Mapped materials
@@ -285,6 +308,8 @@ struct MaterialInfo {
             NormalmapStrength = 1.0f;
             DisplacementFactor = 0.1f;
             Color = 0xFFFFFFFF;
+            Roughness = -1.0f;
+            Pad[0] = Pad[1] = Pad[2] = 0.0f;
         }
 
         static bool FloatEqualEps(float a, float b, float epsilon = 0.0001f) noexcept{
@@ -296,6 +321,7 @@ struct MaterialInfo {
                 FloatEqualEps(SpecularPower, other.SpecularPower) &&
                 FloatEqualEps(NormalmapStrength, other.NormalmapStrength) &&
                 FloatEqualEps(DisplacementFactor, other.DisplacementFactor) &&
+                FloatEqualEps(Roughness, other.Roughness) &&
                 Color == other.Color;
         }
     };
@@ -431,6 +457,40 @@ public:
         lights out of rendering, not on the VobLightInfo being torn down and recreated every toggle. */
     void OnRemovedVob( zCVob* vob, zCWorld* world, bool tearDownLight = true );
 
+    /** OnRemovedVob's second half: drops the vob's VobInfo/SkeletalVobInfo from every list that holds it and
+        frees them. Only compares the vob's address, so it is safe for a vob that may already be gone. */
+    void UnlinkVob( zCVob* vob );
+
+    /** Joins background readers of our vob containers (BaseGraphicsEngine::WaitForVobReaders) before they change.
+        A no-op off the game thread. */
+    void WaitForVobReaders();
+
+    /** Debug provocation and validation switched on from the command line (LifetimeDebug.h). Once per frame. */
+    void RunLifetimeDebug();
+
+    /** -GLIFETIMECHECK: logs freed, duplicated or orphaned entries in our containers and NULLs in the engine's
+        BSP leaf vob lists. */
+    void ValidateLifetimes();
+
+    /** Takes an effect (.PFX) or decal (.TGA) vob out of ParticleEffectVobs / DecalVobs. Address compare only. */
+    void UnlinkEffectVob( zCVob* vob );
+
+    /** Files a vob's info in VobsByVisual under its current visual, and remembers that key for the removal. */
+    void FileVobByVisual( zCVob* vob, BaseVobInfo* info );
+
+    /** Takes a vob out of VobsByVisual under the key it was filed with. */
+    void EraseFromVobsByVisual( zCVob* vob );
+
+    /** Called from the zCVob destructor hook after OnRemovedVob: drops what is keyed by the vob's address
+        beyond its removal from the world (the per-NPC skeletal visual). */
+    void OnVobDestroyed( zCVob* vob );
+
+    /** Drops the skeletal visual infos extracted from this (already destroyed) model. */
+    void DropSkeletalVisualInfosOf( zCModel* zmodel );
+
+    /** Detaches a skeletal visual info from everything that draws it, then deletes it. */
+    void DropSkeletalVisualInfo( SkeletalMeshVisualInfo* info );
+
     /** Called on a SetVisual-Call of a vob */
     void OnSetVisual( zCVob* vob );
 
@@ -448,6 +508,9 @@ public:
 
     /** Called when a material got removed */
     void OnMaterialCreated( zCMaterial* mat );
+
+    /** (Re)loads the moddable time-of-day day kinds (TimeOfDay.ini) for the loaded world. */
+    void ReloadTimeOfDayTints();
 
     /** Loads resources created for this .ZEN */
     void LoadCustomZENResources();
@@ -571,6 +634,14 @@ public:
 
     /** Remove zCFlash object */
     void RemoveFlash( zCFlash* flash );
+
+    /** Removes a dead effect's vob from its world once the frame is done, never from inside our own render
+        loops: RemoveVob destroys the vob and its subtree, re-enters our remove hooks and changes the
+        containers those loops walk. Holds a reference until then. */
+    void QueueVobRemoval( zCVob* vob );
+
+    /** Runs the removals QueueVobRemoval collected. Called after zCWorld::Render of the main world. */
+    void FlushPendingVobRemovals();
 
     /** Add this frame thunder poly strip */
     void AddThunderPolyStrip( zCPolyStrip* polyStrip );
@@ -1025,6 +1096,9 @@ public:
     /** Returns this frame's collected particle instances (populated by DrawParticlesSimple). */
     std::map<zCTexture*, std::vector<ParticleInstanceInfo>>& GetFrameParticles();
 
+    /** This frame's glowing spell effects as lights (populated by DrawParticlesSimple, cleared with the particles) */
+    std::vector<EffectLightInfo>& GetFrameEffectLights();
+
     /** Checks if the normalmaps are there */
     bool CheckNormalmapFilesOld();
 
@@ -1166,6 +1240,9 @@ private:
     size_t HelperVisualFrame = static_cast<size_t>( -1 );
 
     std::vector<zCPolyStrip*> FrameThunderPolyStrips;
+
+    /** Vobs whose effect died this frame, each holding one reference (QueueVobRemoval). */
+    std::vector<zCVob*> PendingVobRemovals;
 
     /** Bumped once per OnWorldUpdate. See GetFrameNumber(). */
     size_t FrameNumber = 0;

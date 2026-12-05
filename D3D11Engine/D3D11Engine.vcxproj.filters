@@ -900,6 +900,39 @@
     <ClInclude Include="StaticLightFarField.h">
       <Filter>Engine\GAPI</Filter>
     </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12GeometryStreams.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12VertexPullSelfTest.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="SkyWeather.h">
+      <Filter>Engine\GAPI\Objects</Filter>
+    </ClInclude>
+    <ClInclude Include="WorldTessOverrides.h">
+      <Filter>Engine\GAPI</Filter>
+    </ClInclude>
+    <ClInclude Include="AutomationInput.h">
+      <Filter>Engine</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12Fsr1Late.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12GpuTimers.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12VisPick.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12VisOutline.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12VisGBuffer.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
+    <ClInclude Include="D3D12Engine\D3D12VisResolve.h">
+      <Filter>Engine\D3D12</Filter>
+    </ClInclude>
     <ClInclude Include="D3D12Engine\D3D12Device.h">
       <Filter>Engine\D3D12</Filter>
     </ClInclude>
@@ -1088,6 +1121,7 @@
     <ClInclude Include="SpatialBVH.h" />
     <ClInclude Include="MorphBlend.h" />
     <ClInclude Include="AsyncVisualExtractor.h" />
+    <ClInclude Include="LifetimeDebug.h" />
     <ClInclude Include="SharedVisualRegistry.h" />
     <ClInclude Include="MorphGpu.h" />
     <ClInclude Include="zCPathSearch.h" />
@@ -1277,6 +1311,42 @@
     </ClCompile>
     <ClCompile Include="StaticLightFarField.cpp">
       <Filter>Engine\GAPI</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12GeometryStreams.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12VertexPullSelfTest.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="SkyWeather.cpp">
+      <Filter>Engine\GAPI\Objects</Filter>
+    </ClCompile>
+    <ClCompile Include="WorldTessOverrides.cpp">
+      <Filter>Engine\GAPI</Filter>
+    </ClCompile>
+    <ClCompile Include="AutomationInput.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12GpuTimers.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12SSGI.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12DDGI.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12VisPick.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12VisOutline.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12VisGBuffer.cpp">
+      <Filter>Engine\D3D12</Filter>
+    </ClCompile>
+    <ClCompile Include="D3D12Engine\D3D12VisResolve.cpp">
+      <Filter>Engine\D3D12</Filter>
     </ClCompile>
     <ClCompile Include="D3D12Engine\D3D12Device.cpp">
       <Filter>Engine\D3D12</Filter>
@@ -1669,6 +1739,7 @@
     <ClCompile Include="D3D12Engine\D3D12Sky.cpp" />
     <ClCompile Include="MorphBlend.cpp" />
     <ClCompile Include="AsyncVisualExtractor.cpp" />
+    <ClCompile Include="LifetimeDebug.cpp" />
     <ClCompile Include="SharedVisualRegistry.cpp" />
     <ClCompile Include="SqliteBlobStore.cpp" />
     <ClCompile Include="D3D12Engine\D3D12MorphFold.cpp" />

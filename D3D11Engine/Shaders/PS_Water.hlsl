@@ -254,6 +254,7 @@ float3 WaterSceneColor( float2 uv ) { return TX_Scene.SampleLevel( SS_Linear, uv
 float3 WaterDistortion( float2 uv ) { return TX_Distortion.Sample( SS_Linear, uv ).xyz; }
 float3 WaterDiffuse( float2 uv ) { return TX_Diffuse.Sample( SS_Linear, uv ).rgb; }
 float3 WaterCube( float3 dir ) { return TX_ReflectionCube.Sample( SS_Linear, dir ).xyz; }
+float3 WaterSunGlintColor() { return lerp( float3( 1.2f, 0.6f, 0.2f ), float3( 5.0f, 5.0f, 5.0f ), saturate( AC_LightPos.y ) ); }
 float3 WaterScatterGround( float3 worldPos, float3 color ) { return ApplyAtmosphericScatteringGround( worldPos, color ); }
 float4 WaterLowClouds( float2 uv ) { return TX_LowClouds.SampleLevel( SS_Linear, uv, 0 ); }
 float4 WaterSkyAverage()
@@ -266,7 +267,7 @@ float4 WaterSkyAverage()
 float4 WaterShoreField( float2 xz )
 {
 	float2 uv = ( xz - WP_ShoreFieldMapping.xy ) * WP_ShoreFieldMapping.zw;
-	if ( any( uv < 0.0f ) || any( uv > 1.0f ) ) return float4( 30000.0f, 5000.0f, 0.0f, 0.0f );
+	if ( WP_ShoreFieldState < 0.5f || any( uv < 0.0f ) || any( uv > 1.0f ) ) return float4( 30000.0f, 5000.0f, 0.0f, 0.0f );
 	return TX_ShoreField.SampleLevel( SS_Linear, uv, 0 );
 }
 
@@ -290,8 +291,11 @@ float3 WaterTraceSSR( float3 worldPos, float3 dir, out float confidence, out flo
 #endif
 }
 
-// Wave height damping towards the shore: calm in the shallows and near land (OceanShoreWeight)
-float OceanDepthWeight( float2 xz ) { float4 f = WaterShoreField( xz ); return OceanShoreWeight( f.y, f.x ); }
+// The sea at an undisplaced position: calmed and turned towards the shore by the baked field
+OceanSurfaceSample OceanAt( float2 xz, float footprintM )
+{
+	return OceanEvaluateAtShore( xz, footprintM, WaterShoreField( xz ), oc.Direction.x );
+}
 
 #include <include/WaterShading.hlsl>
 
@@ -310,10 +314,11 @@ float4 PSMain( PS_INPUT Input ) : SV_TARGET
 	px.oceanNormal = float3( 0.0f, 1.0f, 0.0f );
 	px.oceanFoam = 0.0f;
 	px.oceanActive = 0.0f;
+	px.restXZ = Input.vOceanXZ;
 	float2 oceanFootprint = abs( ddx( Input.vOceanXZ ) ) + abs( ddy( Input.vOceanXZ ) );
 	[branch] if ( WP_IsOcean > 0.5f && WP_OceanFFT > 0.5f )
 	{
-		OceanSurfaceSample os = OceanEvaluate( Input.vOceanXZ, max( oceanFootprint.x, oceanFootprint.y ) / OceanUnitsPerMetre, OceanDepthWeight( Input.vOceanXZ ) );
+		OceanSurfaceSample os = OceanAt( Input.vOceanXZ, max( oceanFootprint.x, oceanFootprint.y ) / OceanUnitsPerMetre );
 		px.oceanNormal = normalize( float3( -os.slope.x, 1.0f, -os.slope.y ) );
 		px.oceanFoam = os.foam;
 		px.oceanActive = 1.0f;
@@ -335,6 +340,7 @@ float4 PSMain( PS_INPUT Input ) : SV_TARGET
 	fr.skyReflection = WP_SkyReflection;
 	fr.shoreFoam = WP_ShoreFoam;
 	fr.shoreFieldState = WP_ShoreFieldState;
+	fr.swellHeight = WP_OceanFFT > 0.5f ? oc.Direction.y : 22.0f;   // b4 is bound with the simulated sea only
 
 	return float4( ShadeWater( px, fr ), 1.0f );
 }

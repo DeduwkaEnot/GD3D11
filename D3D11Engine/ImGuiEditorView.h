@@ -97,6 +97,10 @@ public:
     /** Called when a vob was removed from the world */
     XRESULT OnVobRemovedFromWorld(zCVob* vob);
 
+    /** A selected material or mesh is being freed: drop the selection (pointer compare only). */
+    void OnMaterialDeleted(const zCMaterial* mat);
+    void OnMeshInfoDestroyed(const MeshInfo* mesh);
+
     /** Returns whether the editor is enabled */
     bool GetIsEnabled() const { return IsEnabled; }
     void SetIsEnabled(bool value)
@@ -141,6 +145,14 @@ protected:
     /** Handles selection */
     void DoSelection();
 
+    /** Hands the selection and what the cursor is over to the backend's outline. False when the backend has no
+        visibility buffer: then the editor draws its own line overlays. */
+    bool UpdateHighlight();
+
+    /** The world mesh under the cursor: from the visibility buffer where the backend has one, else a ray cast.
+        `texture` and `tri` are optional. */
+    bool CursorWorldHit(XMFLOAT3& hit, std::string* texture, XMFLOAT3* tri);
+
     /** Handles vegetation removing */
     void DoVegetationRemove();
 
@@ -172,6 +184,7 @@ protected:
     void RenderVegetationTab();
     void RenderSelectionTab();
     void RenderTextureSelectionPanel();
+    void RenderWorldTessellationGroup();
     void RenderVegetationSelectionPanel();
     void RenderVobSettingsDialog();
 
@@ -213,6 +226,8 @@ protected:
     zCMaterial* TracedMaterial;
     VobInfo* TracedVobInfo;
     SkeletalVobInfo* TracedSkeletalVobInfo;
+    EditorHighlight::Item HoverItem;   // what DoSelection found under the cursor, outlined next frame
+    bool GpuOutline = false;           // the backend outlines the selection (visibility buffer)
     ImGuiSelectionInfo Selection;
 
     /** Mouse controls - ImGui handles most of this but we need some state */
@@ -234,9 +249,17 @@ protected:
     float SelectedTexNrmStr;
     float SelectedTexSpecIntens;
     float SelectedTexSpecPower;
-    float SelectedTexDisplacement;
+    bool SelectedTexRoughOverride = false;   // MaterialInfo::Buffer::Roughness >= 0
+    float SelectedTexRoughness = 0.65f;
+
+    /** World tessellation overrides of the selected world mesh (SelectedTessMesh == UINT_MAX: none) */
     float SelectedMeshTessAmount;
+    float SelectedMeshDisplacement;
     float SelectedMeshRoundness;
+    unsigned int SelectedTessMesh;
+    int SelectedTessSectionX;
+    int SelectedTessSectionY;
+    std::string SelectedTessKey;
 
     /** Tab state */
     int MainTabIndex;
@@ -245,9 +268,6 @@ protected:
     /** Panel visibility */
     bool ShowVobSettingsDialog;
     bool ShowMaterialInfoDialog;
-
-    /** Thumbnail texture */
-    GfxTexture* SelectedImageThumbnail;
 
     WidgetContainer* Widgets;
 };

@@ -17,6 +17,7 @@
 #include "WorldConverter.h"
 #include "D3D12Engine/D3D12Texture.h"
 #include "WorldMeshSection.h"
+#include "WorldTessOverrides.h"
 
 static XMFLOAT3 GetCameraPosition() {
     if (oCGame::GetGame() && oCGame::GetGame()->_zCSession_camVob) {
@@ -97,10 +98,11 @@ ImGuiEditorView::ImGuiEditorView() {
     SelectedTexNrmStr = 1.0f;
     SelectedTexSpecIntens = 1.0f;
     SelectedTexSpecPower = 90.0f;
-    SelectedTexDisplacement = 1.0f;
-    SelectedMeshTessAmount = 0.0f;
+    SelectedMeshTessAmount = 1.0f;
     SelectedMeshRoundness = 1.0f;
-    SelectedImageThumbnail = nullptr;
+    SelectedMeshDisplacement = 1.0f;
+    SelectedTessMesh = UINT_MAX;
+    SelectedTessSectionX = SelectedTessSectionY = 0;
 
     MainTabIndex = 0;
     SelectionTabIndex = 0;
@@ -265,10 +267,15 @@ void ImGuiEditorView::RenderSelectionTab() {
 }
 
 void ImGuiEditorView::RenderTextureSelectionPanel() {
-    // Thumbnail image
-    if (SelectedImageThumbnail
-        && GetImTextureIdFromGfx(SelectedImageThumbnail)) {
-        ImGui::Image(GetImTextureIdFromGfx(SelectedImageThumbnail), ImVec2(128, 128));
+    // Thumbnail image, resolved per frame: a texture purge (e.g. toggling normal maps) frees the engine texture
+    GfxTexture* thumbnail = nullptr;
+    if (zCTexture* tx = Selection.SelectedMaterial ? Selection.SelectedMaterial->GetTextureSingle() : nullptr) {
+        if (MyDirectDrawSurface7* surface = tx->GetSurface(); surface && surface->IsSurfaceReady()) {
+            thumbnail = surface->GetEngineTexture();
+        }
+    }
+    if (ImTextureID id = thumbnail ? GetImTextureIdFromGfx(thumbnail) : ImTextureID{}) {
+        ImGui::Image(id, ImVec2(128, 128));
     } else {
         ImGui::Dummy(ImVec2(128, 128));
     }
@@ -320,25 +327,108 @@ void ImGuiEditorView::RenderTextureSelectionPanel() {
         }
     }
 
-    /* per (World) Mesh settings are obsolete and not used. (tesselation  etc.) 
+    // Per-material roughness (D3D12/Vulkan): picks the same 1x1 ORM steps as the default roughness.
+    bool roughChanged = false;
+    ImGui::TextUnformatted("Roughness:");
+    ImGui::SameLine(80);
+    if (ImGui::Checkbox("Override##RoughOverride", &SelectedTexRoughOverride)) {
+        roughChanged = true;
+    }
+    ImGui::BeginDisabled(!SelectedTexRoughOverride);
+    if (ImGui::SliderFloat("##RoughValue", &SelectedTexRoughness, DefaultRoughness::kMin, DefaultRoughness::kMax, "%.2f")) {
+        SelectedTexRoughness = DefaultRoughness::ForStep(DefaultRoughness::StepFor(SelectedTexRoughness));
+    }
+    roughChanged |= ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("(only for materials without an _FX/_ORM map; D3D12/Vulkan)");
+    if (Selection.SelectedMaterial) {
+        zCTexture* roughTex = Selection.SelectedMaterial->GetTextureSingle();
+        MyDirectDrawSurface7* roughSurface = roughTex && roughTex->GetCacheState() == zRES_CACHED_IN ? roughTex->GetSurface() : nullptr;
+        if (roughSurface && roughSurface->GetFxMap()) {
+            ImGui::TextDisabled("This texture has an _FX/_ORM map: the map takes precedence.");
+        }
+    }
+
+    if (roughChanged && Selection.SelectedMaterial && Selection.SelectedMaterial->GetTextureSingle()) {
+        if (MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom(Selection.SelectedMaterial)) {
+            info->buffer.Roughness = SelectedTexRoughOverride ? SelectedTexRoughness : -1.0f;
+            g_MaterialInfoEpoch.fetch_add(1, std::memory_order_relaxed);
+            info->WriteToFile(Selection.SelectedMaterial->GetTextureSingle()->GetNameWithoutExtView());
+        }
+    }
+
+    RenderWorldTessellationGroup();
+}
+
+void ImGuiEditorView::RenderWorldTessellationGroup() {
+    auto& overrides = GetWorldTessOverrides();
+    if (!Selection.SelectedMesh || SelectedTessMesh >= overrides.GetMeshCount()) {
+        return;
+    }
+
     ImGui::Separator();
-    ImGui::Text("WorldMesh-Settings:");
+    ImGui::TextUnformatted("World tessellation");
+    ImGui::Text("Section %d/%d  %s", SelectedTessSectionX, SelectedTessSectionY, SelectedTessKey.c_str());
 
-    ImGui::Text("Displacement:");
+    const auto& rs = Engine::GAPI->GetRendererState().RendererSettings;
+    if (!Engine::IsModernBackend()) {
+        ImGui::TextWrapped("Needs the D3D12 or Vulkan backend.");
+    } else if (!rs.VertexPulling) {
+        ImGui::TextWrapped("Needs Vertex Pulling to be enabled.");
+    } else if (!rs.WorldTessellation) {
+        ImGui::TextWrapped("World Tessellation is off in the settings; values are stored but not visible.");
+    }
+
+    // Applied on slider release: every change rebuilds the GPU table.
+    ImGui::TextUnformatted("Roundness:");
     ImGui::SameLine(80);
-    ImGui::SliderFloat("##Displacement", &SelectedTexDisplacement, -2.0f, 2.0f, "%.2f");
+    ImGui::SliderFloat("##TessRoundness", &SelectedMeshRoundness, 0.0f, 1.0f, "%.2f");
+    bool changed = ImGui::IsItemDeactivatedAfterEdit();
 
-    ImGui::Text("Tesselation:");
+    ImGui::TextUnformatted("Tessellation:");
     ImGui::SameLine(80);
-    ImGui::SliderFloat("##TessAmount", &SelectedMeshTessAmount, 0.0f, 2.0f, "%.2f");
+    ImGui::SliderFloat("##TessFactor", &SelectedMeshTessAmount, 0.0f, 8.0f, "%.2f");
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
 
-    ImGui::Text("Roundness:");
+    ImGui::TextUnformatted("Displacement:");
     ImGui::SameLine(80);
-    ImGui::SliderFloat("##Roundness", &SelectedMeshRoundness, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("##TessDisplacement", &SelectedMeshDisplacement, 0.0f, 4.0f, "%.2f");
+    changed |= ImGui::IsItemDeactivatedAfterEdit();
 
-    ImGui::Spacing();
-    ImGui::TextWrapped("Press Space to subdivide the selected surface. (Not saved yet)");
-    */
+    if (changed) {
+        WorldTessParams p = overrides.Get(SelectedTessMesh);
+        p.Roundness = SelectedMeshRoundness;
+        p.Factor = SelectedMeshTessAmount;
+        p.Displacement = SelectedMeshDisplacement;
+        overrides.Set(SelectedTessMesh, p);
+    }
+
+    zCTexture* meshTex = overrides.GetMeshTexture(SelectedTessMesh);
+    MyDirectDrawSurface7* heightSurface = meshTex && meshTex->GetCacheState() == zRES_CACHED_IN ? meshTex->GetSurface() : nullptr;
+    if (!Engine::IsModernBackend() || !heightSurface || !heightSurface->HasHeightmapFile()) {
+        ImGui::TextUnformatted("Height map: none");
+    } else {
+        ImGui::TextUnformatted(heightSurface->GetHeightmap() ? "Height map: loaded" : "Height map: not loaded");
+    }
+
+    zCTexture* tex = Selection.SelectedMaterial ? Selection.SelectedMaterial->GetTextureSingle() : nullptr;
+    if (tex && ImGui::Button("Apply to all meshes with this texture")) {
+        WorldTessParams p = overrides.Get(SelectedTessMesh);
+        p.Roundness = SelectedMeshRoundness;
+        p.Factor = SelectedMeshTessAmount;
+        p.Displacement = SelectedMeshDisplacement;
+        overrides.SetForTexture(tex, p);
+    }
+    if (ImGui::Button("Reset mesh")) {
+        overrides.ResetMesh(SelectedTessMesh);
+        SelectedMeshRoundness = 1.0f;
+        SelectedMeshTessAmount = 1.0f;
+        SelectedMeshDisplacement = 1.0f;
+    }
+
+    if (overrides.IsDirty()) {
+        ImGui::TextWrapped("Unsaved changes: press Save Level.");
+    }
 }
 
 void ImGuiEditorView::RenderVegetationSelectionPanel() {
@@ -444,7 +534,9 @@ void ImGuiEditorView::Update(float deltaTime) {
 
     Widgets->Render();
 
-    if (Selection.SelectedMesh) {
+    // D3D12/Vulkan outline the selection from the visibility buffer; without one the line overlays stand in.
+    GpuOutline = UpdateHighlight();
+    if (Selection.SelectedMesh && !GpuOutline) {
         VisualizeMeshInfo(Selection.SelectedMesh, XMFLOAT4(1, 0, 0, 1));
     }
 
@@ -462,6 +554,11 @@ void ImGuiEditorView::Update(float deltaTime) {
     }
 
     bool ctrlHeld = io.KeyCtrl;
+
+    // Dragging the move gizmo: it warps the cursor every frame, which must neither pick nor fly the camera.
+    if (Widgets->IsWidgetClicked()) {
+        return;
+    }
 
     // Handle selection and placement modes
     if (Mode == EM_PLACE_VEGETATION) {
@@ -482,7 +579,6 @@ void ImGuiEditorView::Update(float deltaTime) {
 }
 
 void ImGuiEditorView::DoVegetationRemove() {
-    XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
     XMFLOAT3 hit;
     XMFLOAT3 hitTri[3];
 
@@ -494,7 +590,7 @@ void ImGuiEditorView::DoVegetationRemove() {
     bool ctrlHeld = io.KeyCtrl;
     
     if (Selection.SelectedVegetationBox) {
-        if (Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hit, nullptr, hitTri)) {
+        if (CursorWorldHit(hit, nullptr, hitTri)) {
             XMFLOAT4 c;
 
             // Do this when only Mouse1 and CTRL are pressed
@@ -520,9 +616,8 @@ void ImGuiEditorView::DoVegetationRemove() {
 }
 
 void ImGuiEditorView::DoVegetationPlacement() {
-    XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
     XMFLOAT3 hit;
-    XMFLOAT3 hitTri[3];
+    XMFLOAT3 hitTri[3] = {};
 
     TracedTexture = "";
 
@@ -535,7 +630,7 @@ void ImGuiEditorView::DoVegetationPlacement() {
     bool leftDown = io.MouseDown[0];
 
     // Trace the worldmesh from the cursor
-    if (Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hit, rtp, hitTri)) {
+    if (CursorWorldHit(hit, rtp, hitTri)) {
         // Update the position if successful
         DraggedBoxCenter = hit;
 
@@ -597,62 +692,124 @@ GVegetationBox* ImGuiEditorView::FindVegetationFromMeshInfo(MeshInfo* info) {
 }
 
 void ImGuiEditorView::DoSelection() {
-    XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
-    XMFLOAT3 hitVob(FLT_MAX, FLT_MAX, FLT_MAX), hitSkel(FLT_MAX, FLT_MAX, FLT_MAX), hitWorld(FLT_MAX, FLT_MAX, FLT_MAX);
-    XMFLOAT3 hitTri[3];
-    MeshInfo* hitMesh = nullptr;
-    zCMaterial* hitMaterial = nullptr, *hitMaterialVob = nullptr;
+    HoverItem = {};
     TracedTexture = "";
-
     TracedSkeletalVobInfo = nullptr;
     TracedVobInfo = nullptr;
     TracedMaterial = nullptr;
     TracedVegetationBox = nullptr;
 
-    // Trace mesh-less vegetationboxes. This tests the grass instances themselves, so an empty spot
-    // between two boxes lets the click through to whatever is behind it.
-    float lenVeg = FLT_MAX;
-    GVegetationBox* tVegBox = TraceVegetationBoxes(GetCameraPosition(), wDir, &lenVeg);
+    enum class EHit { None, Vegetation, World, Skeletal, Vob };
+    EHit winner = EHit::None;
+    XMFLOAT3 hitWorld(FLT_MAX, FLT_MAX, FLT_MAX);
+    XMFLOAT3 hitTri[3] = {};
+    bool hasTri = false;
+    MeshInfo* hitMesh = nullptr;
+    zCMaterial* hitMaterial = nullptr, *hitMaterialVob = nullptr;
+    GVegetationBox* tVegBox = nullptr;
+    VobInfo* tVob = nullptr;
+    SkeletalVobInfo* tSkelVob = nullptr;
 
-    // Trace vobs
-    VobInfo* tVob = Engine::GAPI->TraceStaticMeshVobsBB(GetCameraPosition(), wDir, hitVob, &hitMaterialVob);
-    SkeletalVobInfo* tSkelVob = Engine::GAPI->TraceSkeletalMeshVobsBB(GetCameraPosition(), wDir, hitSkel);
+    // D3D12/Vulkan with the visibility buffer: the object under the cursor is a readback, a few frames behind
+    // the cursor, and the only answer: no ray casts. Only a backend without one (D3D11) traces on the CPU.
+    VisPickHit pick;
+    const POINT cursor = Engine::GAPI->GetCursorPosition();
+    const bool visPick = Engine::GraphicsEngine->PickVisibilityBuffer(cursor.x, cursor.y, pick);
+    bool picked = false;
+    if (visPick && pick.Valid) {
+        picked = true;
+        switch (pick.Kind) {
+        case VisPickHit::EKind::None:
+            break;   // sky, water, particles: nothing to select
+        case VisPickHit::EKind::Vegetation:
+            tVegBox = pick.VegetationBox;
+            winner = EHit::Vegetation;
+            break;
+        case VisPickHit::EKind::WorldMesh:
+            hitWorld = pick.Position;
+            hitMesh = pick.Mesh;
+            hitMaterial = pick.Material;
+            hasTri = pick.HasTriangle;
+            memcpy(hitTri, pick.Triangle, sizeof(hitTri));
+            if (hitMaterial && hitMaterial->GetTextureSingle())
+                TracedTexture = hitMaterial->GetTextureSingle()->GetNameWithoutExt();
+            winner = EHit::World;
+            break;
+        case VisPickHit::EKind::Skeletal:
+            tSkelVob = pick.SkeletalVob;
+            winner = tSkelVob ? EHit::Skeletal : EHit::None;
+            break;
+        case VisPickHit::EKind::Vob:
+            tVob = pick.Vob;
+            hitMaterialVob = pick.Material;
+            winner = tVob ? EHit::Vob : EHit::None;
+            break;
+        }
+    }
 
-    // Trace the worldmesh from the cursor
-    bool hasWorldHit = Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hitWorld, &TracedTexture, hitTri, &hitMesh, &hitMaterial);
+    if (!visPick) {
+        XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
+        XMFLOAT3 hitVob(FLT_MAX, FLT_MAX, FLT_MAX), hitSkel(FLT_MAX, FLT_MAX, FLT_MAX);
 
-    float lenVob;
-    XMStoreFloat(&lenVob, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitVob)));
-    float lenSkel;
-    XMStoreFloat(&lenSkel, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitSkel)));
-    float lenWorld = FLT_MAX;
-    if (hasWorldHit)
-        XMStoreFloat(&lenWorld, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitWorld)));
+        // Trace mesh-less vegetationboxes. This tests the grass instances themselves, so an empty spot
+        // between two boxes lets the click through to whatever is behind it.
+        float lenVeg = FLT_MAX;
+        tVegBox = TraceVegetationBoxes(GetCameraPosition(), wDir, &lenVeg);
 
-    // Check vegetation hit. Only wins when the grass is actually the nearest thing under the cursor,
-    // so it can't steal the selection from a mesh standing in front of it.
-    if (tVegBox && lenVeg < lenVob && lenVeg < lenSkel && lenVeg < lenWorld) {
+        // Trace vobs
+        tVob = Engine::GAPI->TraceStaticMeshVobsBB(GetCameraPosition(), wDir, hitVob, &hitMaterialVob);
+        tSkelVob = Engine::GAPI->TraceSkeletalMeshVobsBB(GetCameraPosition(), wDir, hitSkel);
+
+        // Trace the worldmesh from the cursor
+        bool hasWorldHit = Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hitWorld, &TracedTexture, hitTri, &hitMesh, &hitMaterial);
+        hasTri = hasWorldHit;
+
+        float lenVob;
+        XMStoreFloat(&lenVob, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitVob)));
+        float lenSkel;
+        XMStoreFloat(&lenSkel, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitSkel)));
+        float lenWorld = FLT_MAX;
+        if (hasWorldHit)
+            XMStoreFloat(&lenWorld, XMVector3Length(GetCameraPositionXM() - XMLoadFloat3(&hitWorld)));
+
+        // Vegetation only wins when the grass is actually the nearest thing under the cursor, so it can't
+        // steal the selection from a mesh standing in front of it.
+        if (tVegBox && lenVeg < lenVob && lenVeg < lenSkel && lenVeg < lenWorld)
+            winner = EHit::Vegetation;
+        else if (hasWorldHit && lenWorld < lenVob && lenWorld < lenSkel)
+            winner = EHit::World;
+        else if (tSkelVob && lenSkel < lenVob && lenSkel < lenWorld)
+            winner = EHit::Skeletal;
+        else if (tVob && lenVob < lenSkel && lenVob < lenWorld)
+            winner = EHit::Vob;
+    }
+
+    switch (winner) {
+    case EHit::None:
+        return;
+
+    case EHit::Vegetation:
         TracedVegetationBox = tVegBox;
         TracedVegetationBox->VisualizeGrass(XMFLOAT4(1, 1, 1, 1));
         return;
-    }
 
-    // Check world hit
-    if (hasWorldHit && lenWorld < lenVob && lenWorld < lenSkel) {
+    case EHit::World:
         TracedPosition = hitWorld;
 
         if (SelectTrianglesOnly) {
-            memcpy(SelectedTriangle, hitTri, sizeof(SelectedTriangle));
+            if (hasTri) {
+                memcpy(SelectedTriangle, hitTri, sizeof(SelectedTriangle));
 
-            // Visualize triangle
-            FXMVECTOR nrm = Toolbox::ComputeNormal(hitTri[0], hitTri[1], hitTri[2]);
-            XMFLOAT3 hitTri0_XMFLOAT3;
-            XMFLOAT3 hitTri1_XMFLOAT3;
-            XMFLOAT3 hitTri2_XMFLOAT3;
-            XMStoreFloat3(&hitTri0_XMFLOAT3, XMLoadFloat3(&hitTri[0]) + nrm);
-            XMStoreFloat3(&hitTri1_XMFLOAT3, XMLoadFloat3(&hitTri[1]) + nrm);
-            XMStoreFloat3(&hitTri2_XMFLOAT3, XMLoadFloat3(&hitTri[2]) + nrm);
-            Engine::GraphicsEngine->GetLineRenderer()->AddTriangle(hitTri0_XMFLOAT3, hitTri1_XMFLOAT3, hitTri2_XMFLOAT3);
+                // Visualize triangle
+                FXMVECTOR nrm = Toolbox::ComputeNormal(hitTri[0], hitTri[1], hitTri[2]);
+                XMFLOAT3 hitTri0_XMFLOAT3;
+                XMFLOAT3 hitTri1_XMFLOAT3;
+                XMFLOAT3 hitTri2_XMFLOAT3;
+                XMStoreFloat3(&hitTri0_XMFLOAT3, XMLoadFloat3(&hitTri[0]) + nrm);
+                XMStoreFloat3(&hitTri1_XMFLOAT3, XMLoadFloat3(&hitTri[1]) + nrm);
+                XMStoreFloat3(&hitTri2_XMFLOAT3, XMLoadFloat3(&hitTri[2]) + nrm);
+                Engine::GraphicsEngine->GetLineRenderer()->AddTriangle(hitTri0_XMFLOAT3, hitTri1_XMFLOAT3, hitTri2_XMFLOAT3);
+            }
 
             TracedMaterial = hitMaterial;
         } else {
@@ -667,47 +824,84 @@ void ImGuiEditorView::DoSelection() {
             TracedMesh = hitMesh;
             TracedMaterial = hitMaterial;
 
-            if (Selection.SelectedMesh != TracedMesh)
-                VisualizeMeshInfo(hitMesh);
+            if (hitMesh && Selection.SelectedMesh != TracedMesh) {
+                HoverItem.WorldMesh = hitMesh;
+                if (!GpuOutline) VisualizeMeshInfo(hitMesh);
+            }
+        }
+        return;
+
+    case EHit::Skeletal: {
+        TracedSkeletalVobInfo = tSkelVob;
+        if (Selection.SelectedSkeletalVob != tSkelVob) HoverItem.SkeletalVob = tSkelVob;
+        if (!GpuOutline) {
+            XMFLOAT3 minAABB;
+            XMFLOAT3 maxAABB;
+            XMStoreFloat3(&minAABB, XMVectorSet(TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.x, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.y, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.z, 0) + TracedSkeletalVobInfo->Vob->GetPositionWorldXM());
+            XMStoreFloat3(&maxAABB, XMVectorSet(TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.x, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.y, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.z, 0) + TracedSkeletalVobInfo->Vob->GetPositionWorldXM());
+            Engine::GraphicsEngine->GetLineRenderer()->AddAABBMinMax(minAABB, maxAABB, XMFLOAT4(1, 1, 1, 1));
         }
 
-        return;
-    }
-
-    // Check skeletal hit
-    if (tSkelVob && lenSkel < lenVob && lenSkel < lenWorld) {
-        TracedSkeletalVobInfo = tSkelVob;
-        XMFLOAT3 minAABB;
-        XMFLOAT3 maxAABB;
-        XMStoreFloat3(&minAABB, XMVectorSet(TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.x, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.y, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Min.z, 0) + TracedSkeletalVobInfo->Vob->GetPositionWorldXM());
-        XMStoreFloat3(&maxAABB, XMVectorSet(TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.x, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.y, TracedSkeletalVobInfo->Vob->GetBBoxLocal().Max.z, 0) + TracedSkeletalVobInfo->Vob->GetPositionWorldXM());
-        Engine::GraphicsEngine->GetLineRenderer()->AddAABBMinMax(minAABB, maxAABB, XMFLOAT4(1, 1, 1, 1));
-
-        if (!TracedSkeletalVobInfo->VisualInfo->Meshes.empty())
+        if (picked && pick.Material)
+            TracedMaterial = pick.Material;
+        else if (!TracedSkeletalVobInfo->VisualInfo->Meshes.empty())
             TracedMaterial = (*TracedSkeletalVobInfo->VisualInfo->Meshes.begin()).first;
-
         return;
     }
 
-    // Check vob hit
-    if (tVob && lenVob < lenSkel && lenVob < lenWorld) {
+    case EHit::Vob: {
         TracedVobInfo = tVob;
+        TracedMaterial = hitMaterialVob;
+        if (Selection.SelectedVobInfo != tVob) HoverItem.Vob = tVob;
+        if (GpuOutline) return;
+
         XMFLOAT3 min_XMFloat3;
         XMFLOAT3 max_XMFloat3;
         XMStoreFloat3(&min_XMFloat3, XMVectorSet(TracedVobInfo->Vob->GetBBoxLocal().Min.x, TracedVobInfo->Vob->GetBBoxLocal().Min.y, TracedVobInfo->Vob->GetBBoxLocal().Min.z, 0) + TracedVobInfo->Vob->GetPositionWorldXM());
         XMStoreFloat3(&max_XMFloat3, XMVectorSet(TracedVobInfo->Vob->GetBBoxLocal().Max.x, TracedVobInfo->Vob->GetBBoxLocal().Max.y, TracedVobInfo->Vob->GetBBoxLocal().Max.z, 0) + TracedVobInfo->Vob->GetPositionWorldXM());
         Engine::GraphicsEngine->GetLineRenderer()->AddAABBMinMax(min_XMFloat3, max_XMFloat3, XMFLOAT4(1, 1, 1, 1));
 
-        TracedMaterial = hitMaterialVob;
-
         if (Selection.SelectedVobInfo != TracedVobInfo && hitMaterialVob) {
-            XMFLOAT4X4 world;
-            XMStoreFloat4x4(&world, XMMatrixTranspose(XMLoadFloat4x4(TracedVobInfo->Vob->GetWorldMatrixPtr())));
-            VisualizeMeshInfo(TracedVobInfo->VisualInfo->Meshes[hitMaterialVob][0].get(), XMFLOAT4(1, 1, 1, 1), false, &world);
+            auto meshes = TracedVobInfo->VisualInfo->Meshes.find(hitMaterialVob);
+            if (meshes != TracedVobInfo->VisualInfo->Meshes.end() && !meshes->second.empty()) {
+                XMFLOAT4X4 world;
+                XMStoreFloat4x4(&world, XMMatrixTranspose(XMLoadFloat4x4(TracedVobInfo->Vob->GetWorldMatrixPtr())));
+                VisualizeMeshInfo(meshes->second[0].get(), XMFLOAT4(1, 1, 1, 1), false, &world);
+            }
         }
-
         return;
     }
+    }
+}
+
+bool ImGuiEditorView::UpdateHighlight() {
+    EditorHighlight h;
+    h.Selected.WorldMesh = Selection.SelectedMesh;
+    h.Selected.Vob = Selection.SelectedVobInfo;
+    h.Selected.SkeletalVob = Selection.SelectedSkeletalVob;
+    h.Hovered = HoverItem;
+    HoverItem = {};   // DoSelection finds it again while the cursor rests
+    return Engine::GraphicsEngine->SetEditorHighlight(h);
+}
+
+bool ImGuiEditorView::CursorWorldHit(XMFLOAT3& hit, std::string* texture, XMFLOAT3* tri) {
+    VisPickHit pick;
+    const POINT cursor = Engine::GAPI->GetCursorPosition();
+    if (Engine::GraphicsEngine->PickVisibilityBuffer(cursor.x, cursor.y, pick)) {
+        if (!pick.Valid || pick.Kind != VisPickHit::EKind::WorldMesh) return false;
+        hit = pick.Position;
+        if (texture) {
+            *texture = pick.Material && pick.Material->GetTextureSingle()
+                ? pick.Material->GetTextureSingle()->GetNameWithoutExt() : std::string();
+        }
+        if (tri) {
+            if (pick.HasTriangle) memcpy(tri, pick.Triangle, sizeof(pick.Triangle));
+            else tri[0] = tri[1] = tri[2] = hit;
+        }
+        return true;
+    }
+    XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
+    return Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hit, texture, tri);
 }
 
 void ImGuiEditorView::VisualizeMeshInfo(MeshInfo* m, const XMFLOAT4& color, bool showBounds, const XMFLOAT4X4* world) {
@@ -722,7 +916,7 @@ void ImGuiEditorView::VisualizeMeshInfo(MeshInfo* m, const XMFLOAT4& color, bool
         return slim ? (*slim)[idx].Position : m->Vertices[idx].Position;
     };
     auto edgeMark = [&](VERTEX_INDEX idx) -> float {
-        return slim ? (*slim)[idx].TexCoord2.x : m->Vertices[idx].TexCoord2.x;
+        return slim ? 1.0f : m->Vertices[idx].TexCoord2.x;   // the slim world copy keeps no edge marks
     };
 
     for (unsigned int i = 0; i < m->Indices.size(); i += 3) {
@@ -764,11 +958,8 @@ void ImGuiEditorView::OnMouseClick(int button) {
         SelectionTabIndex = 0; // Default to texture tab
 
         if (shiftHeld) {
-            XMFLOAT3 wDir; XMStoreFloat3(&wDir, Engine::GAPI->UnprojectCursorXM());
             XMFLOAT3 hit;
-            XMFLOAT3 hitTri[3];
-            auto hasHit = Engine::GAPI->TraceWorldMesh(GetCameraPosition(), wDir, hit, nullptr, hitTri);
-            if (hasHit) {
+            if (CursorWorldHit(hit, nullptr, nullptr)) {
                 XMFLOAT3 pos = hit;
                 Logging::Inf( "Setting player position to: {}", float3(pos).toString() );
                 pos.y += 370.0f; // Spawn above ground to avoid getting stuck in terrain
@@ -855,32 +1046,31 @@ void ImGuiEditorView::UpdateSelectionPanel() {
     ShowVobSettingsDialog = Selection.SelectedSkeletalVob != nullptr || Selection.SelectedVobInfo != nullptr;
     
     if (Selection.SelectedMaterial && Selection.SelectedMaterial->GetTextureSingle()) {
-        auto tx = Selection.SelectedMaterial->GetTextureSingle();
-        // Select preferred texture for the texture settings
-        // Engine::AntTweakBar->SetPreferredTextureForSettings(tx->GetNameWithoutExt());
-
-        // Update thumbnail
-
-        if (MyDirectDrawSurface7* surface = tx->GetSurface(); surface && surface->IsSurfaceReady()) {
-            if (GfxTexture* engineTex = surface->GetEngineTexture()) {
-                SelectedImageThumbnail = engineTex;
-            }
-        }
-
         // Load texture settings
         MaterialInfo* info = Engine::GAPI->GetMaterialInfoFrom(Selection.SelectedMaterial);
         if (info) {
             SelectedTexNrmStr = info->buffer.NormalmapStrength;
             SelectedTexSpecIntens = info->buffer.SpecularIntensity;
             SelectedTexSpecPower = info->buffer.SpecularPower;
+            SelectedTexRoughOverride = info->buffer.Roughness >= 0.0f;
+            if (SelectedTexRoughOverride) {
+                SelectedTexRoughness = DefaultRoughness::ForStep(DefaultRoughness::StepFor(info->buffer.Roughness));
+            }
         }
     }
 
-    if (Selection.SelectedMesh) {
-        // Reset mesh settings
-        SelectedTexDisplacement = 0.f;
-        SelectedMeshRoundness = 0.f;
-        SelectedMeshTessAmount = 0.f;
+    // World tessellation overrides of the selected mesh (looked up once per selection, not per frame)
+    SelectedTessMesh = UINT_MAX;
+    if (auto* worldMesh = dynamic_cast<WorldMeshInfo*>(Selection.SelectedMesh)) {
+        auto& overrides = GetWorldTessOverrides();
+        if (worldMesh->TessMeshIndex < overrides.GetMeshCount()
+            && overrides.GetMeshInfo(worldMesh->TessMeshIndex, SelectedTessSectionX, SelectedTessSectionY, SelectedTessKey)) {
+            SelectedTessMesh = worldMesh->TessMeshIndex;
+            const WorldTessParams p = overrides.Get(SelectedTessMesh);
+            SelectedMeshRoundness = p.Roundness;
+            SelectedMeshTessAmount = p.Factor;
+            SelectedMeshDisplacement = p.Displacement;
+        }
     }
 }
 
@@ -1096,7 +1286,8 @@ bool ImGuiEditorView::OnWindowMessage(HWND hWnd, unsigned int msg, WPARAM wParam
         break;
 
     case WM_LBUTTONUP:
-        if (!io.WantCaptureMouse && !MMovedAfterClick) {
+        // Releasing a gizmo drag (Widgets hears the release after this) keeps the selection it moved.
+        if (!io.WantCaptureMouse && !MMovedAfterClick && !Widgets->IsWidgetClicked()) {
             OnMouseClick(0);
         }
         MMovedAfterClick = false;
@@ -1269,6 +1460,20 @@ GVegetationBox* ImGuiEditorView::TraceVegetationBoxes(const XMFLOAT3& wPos, cons
         *distance = nearest;
 
     return b;
+}
+
+void ImGuiEditorView::OnMaterialDeleted(const zCMaterial* mat) {
+    if (mat && Selection.SelectedMaterial == mat) {
+        Selection.Reset();
+        ShowVobSettingsDialog = false;
+    }
+}
+
+void ImGuiEditorView::OnMeshInfoDestroyed(const MeshInfo* mesh) {
+    if (mesh && Selection.SelectedMesh == mesh) {
+        Selection.Reset();
+        ShowVobSettingsDialog = false;
+    }
 }
 
 XRESULT ImGuiEditorView::OnVobRemovedFromWorld(zCVob* vob) {

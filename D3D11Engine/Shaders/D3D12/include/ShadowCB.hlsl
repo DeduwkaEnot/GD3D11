@@ -11,6 +11,8 @@
 //   [448, 500) UploadWetnessConstants        — WetSkyCBData   (kWetSkyCbOffset  = 448)
 //   [500, 512) UploadRtSunConstants          — RtSunCBData    (kRtSunCbOffset   = 500)
 //   [512, 528) UploadFarFieldConstants       — FarFieldCBData (kFarFieldCbOffset = 512)
+//   [528, 560) UploadSsgiConstants           — SsgiCBData     (kSsgiCbOffset     = 528)
+//   [560, 624) UploadDdgiConstants           — DdgiCBData     (kDdgiCbOffset     = 560)
 // Vegetation.hlsl applies no wetness/SSR and reads no ShadowMap.hlsl helpers for those fields, but must
 // still declare them so its copy of this same 512-byte resource keeps the sky-IBL tail at the right
 // offset — three (four, with Decal) disjoint writers into one layout.
@@ -36,7 +38,7 @@ cbuffer ShadowCB : register(SHADOWCB_REGISTER)
     // doubles as the sky-visibility map (SampleSkyVisibility) and is kept fresh while dry for it.
     float4x4 RainViewProj;
     float    SceneWetness;      float RainFxWeight;     float RainTime;   uint RainShadowIndex;
-    uint     DistortionIndex;   float RainShadowMapSize; float WetLightReflections; float _wetpad;
+    uint     DistortionIndex;   float RainShadowMapSize; float WetLightReflections; float IndoorAmbientStrength;
     // --- Screen-space AO / opaque-SSR-reprojection block, 80 bytes, written by UploadAoScreenConstants
     // (kAoReprojCbOffset). AoInvRes: 1/screen-size, which SampleScreenSpaceAO turns SV_Position into a mask
     // UV with. SsrPrevColorIndex/SsrPrevDepthIndex + SsrPrevViewProj: the previous-frame opaque scene
@@ -64,6 +66,14 @@ cbuffer ShadowCB : register(SHADOWCB_REGISTER)
     uint     RtSunSceneIndex;    float RtSunDistance;   float RtSunFadeBand;
     // --- Static-light far field (kFarFieldCbOffset = 512), UploadFarFieldConstants. Enabled 0 = no bake.
     float    FarFieldNear;       float FarFieldInvFade; uint FarFieldEnabled;   float _ffpad;
+    // --- Screen-space GI (kSsgiCbOffset = 528), UploadSsgiConstants. SsgiIndex = SRV slot + 1, 0 = GI off.
+    uint     SsgiIndex;          float SsgiIntensity;   float2 SsgiHalfRes;
+    float    SsgiProjA;          float SsgiProjB;       float SsgiSaturation;  float GiFogGlow;   // GiFogGlow: DDGI fog
+    // --- Probe-volume GI (kDdgiCbOffset = 560), UploadDdgiConstants. Indices = SRV slot + 1, 0 = DDGI off.
+    int3     DdgiOrigin;         uint  DdgiIrradianceIndex;
+    int3     DdgiCounts;         uint  DdgiDistanceIndex;
+    float    DdgiSpacing;        float DdgiIntensity;   float DdgiMaxDarkening; float DdgiSaturation;
+    float2   DdgiIrrInvSize;     float2 DdgiDistInvSize;
 };
 
 #endif // D3D12_SHADOWCB_HLSL

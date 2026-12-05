@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "AsyncVisualExtractor.h"
 #include "WorldObjects.h"
 #include "WorldMeshSection.h"
 #include "zCPolygon.h"
@@ -12,8 +13,13 @@
 #include "SharedVisualRegistry.h"
 #include "WorldConverter.h"
 #include "MorphGpu.h"
+#include "ImGuiShim.h"
+#include "RHI/GpuDebug.h"
 
 MeshVisualInfo::~MeshVisualInfo() {
+    // Backends that cache this pointer (D3D12's VOB arena retry list) must drop it before anything below
+    // or in the base class frees what they would read through it.
+    if ( Engine::GraphicsEngine ) Engine::GraphicsEngine->OnMeshVisualInfoDestroyed( this );
     // Node attachments may be extracted on a worker thread (WorldConverter::ExtractNodeVisualAsync).
     // Never free the target out from under a running job.
     if ( !GetIsReady() ) {
@@ -25,9 +31,28 @@ MeshVisualInfo::~MeshVisualInfo() {
         RestVisual = nullptr;
     }
     if ( MorphMeshVisual ) {
-        zCObject_Release( MorphMeshVisual );
+        // Never inline: this can be the last reference, and the zCMorphMesh's destructor re-enters
+        // OnVisualDeleted, which walks and deletes out of the very containers our callers are iterating
+        // (render loops, ResetVobs, the shared-visual registry).
+        s_AsyncVisualExtractor->QueueRelease( MorphMeshVisual );
+        MorphMeshVisual = nullptr;
     }
     delete FullMesh;
+}
+
+void MeshVisualInfo::operator delete( void* p, size_t size ) {
+    static const bool poison = [] {
+        const bool on = GpuDebug::CommandLineHas( "-GSTRESSPOISONVISUALS" );
+        if ( on ) Logging::Wrn( "-GSTRESSPOISONVISUALS: deleted MeshVisualInfos are poisoned and leaked (lifetime stress test)" );
+        return on;
+    }();
+    if ( !p ) return;
+    if ( poison ) {
+        // Leaked on purpose: memory that is never reused keeps the poison, so a stale reader can't get lucky.
+        memset( p, 0xDD, size );
+        return;
+    }
+    ::operator delete( p, size );
 }
 
 SkeletalVobInfo::~SkeletalVobInfo() {
@@ -102,11 +127,13 @@ MeshInfo::~MeshInfo() {
     // Drop any raw MeshInfo* a backend cached outside this object's own owner (D3D12's VOB arena
     // mega-buffer) BEFORE Vertices/Indices below are torn down - see OnMeshInfoDestroyed's comment.
     if ( Engine::GraphicsEngine ) Engine::GraphicsEngine->OnMeshInfoDestroyed( this );
+    if ( Engine::ImGuiHandle ) Engine::ImGuiHandle->OnMeshInfoDestroyed( this );   // the editor's selection
     // Queued morph-fold jobs hold this pointer; the flag keeps every other mesh off MorphGpu's lock.
     if ( MorphFoldQueued ) MorphGpu::Forget( this );
 
     MeshVertexBuffer.reset();
     MeshPositionBuffer.reset();
+    MeshTessBuffer.reset();
     MeshIndexBuffer.reset();
     MeshShadowIndexBuffer.reset();
 }
@@ -119,8 +146,6 @@ void WorldMeshInfo::ShrinkCpuVertices() {
     CpuVertices.resize( Vertices.size() );
     for ( size_t i = 0; i < Vertices.size(); ++i ) {
         CpuVertices[i].Position = Vertices[i].Position;
-        CpuVertices[i].TexCoord = Vertices[i].TexCoord;
-        CpuVertices[i].TexCoord2 = Vertices[i].TexCoord2;
     }
 
     // clear() alone keeps the capacity, which is the whole 60-bytes-per-vertex allocation we are here to

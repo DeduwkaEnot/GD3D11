@@ -50,6 +50,7 @@ namespace {
     constexpr uint32_t kWorldInstanceId = 0xFFFFFFu;
     constexpr uint32_t kMatAlphaTest = 0x80000000u;
     constexpr uint32_t kMatNoTexture = 0x40000000u;
+    constexpr uint32_t kMatTwoSided = 0x20000000u;   // world SUN_BLOCKER shell: a back-face hit is a wall (DDGI)
     constexpr uint32_t kMatSlotMask = 0x0000FFFFu;   // MaterialFx packs its table slot above
 
     constexpr DXGI_FORMAT kColorFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -311,6 +312,7 @@ struct D3D12RayTracing::Impl {
         const MeshInfo* Wrapped = nullptr;
         Rhi::Resource* VertexBuffer = nullptr;
         std::vector<zCMaterial*> Materials;
+        std::vector<uint32_t> MaterialFlags;   // per Materials entry, OR'ed into its resolved word (kMatTwoSided)
         ComPtr<Rhi::Resource> Geoms;   // DEFAULT, uint2 per geometry
         bool Failed = false;
     } WorldBlas;
@@ -321,6 +323,7 @@ struct D3D12RayTracing::Impl {
     uint32_t NextGeneration = 1;
     std::mutex DestroyedMutex;
     std::vector<const MeshInfo*> DestroyedMeshes;   // OnMeshInfoDestroyed may run on any thread
+    std::vector<const MeshVisualInfo*> DestroyedVisuals;   // likewise, OnMeshVisualInfoDestroyed
 
     struct FrameSlot {
         ComPtr<Rhi::Resource> Ring;
@@ -418,7 +421,7 @@ struct D3D12RayTracing::Impl {
         Rhi::Device* rhi = Rhi();
         if ( !s.Ring ) {
             const D3D12_RESOURCE_DESC d = BufferDesc( kRingBytes );
-            if ( FAILED( rhi->CreateResource( DefaultUploadHeapType, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, s.Ring.GetAddressOf() ) ) )
+            if ( FAILED( E.CreateGpuReadRing( d, s.Ring, GpuRing::Instances ) ) )
                 return false;
             s.Ring->SetName( L"RtFrameRing" );
             D3D12_RANGE noRead = { 0, 0 };
@@ -588,6 +591,7 @@ struct D3D12RayTracing::Impl {
                     if ( inserted ) {
                         if ( WorldBlas.Materials.size() >= kMaxWorldMaterials ) { materialIndex.erase( it ); continue; }
                         WorldBlas.Materials.push_back( key.Material );
+                        WorldBlas.MaterialFlags.push_back( key.Info && key.Info->MaterialType == MaterialInfo::MT_SunBlocker ? kMatTwoSided : 0u );
                     }
                     const UINT count = static_cast<UINT>( mesh->Indices.size() );
                     GeomDescs.push_back( TriangleGeometry( vbVa, sizeof( ExVertexStructGPU ), vertexCount,
@@ -1094,10 +1098,21 @@ struct D3D12RayTracing::Impl {
     // Destroyed meshes are dropped before any lookup, so a new mesh at a recycled address never hits a stale entry.
     void DrainDestroyed() {
         static std::vector<const MeshInfo*> meshes;
+        static std::vector<const MeshVisualInfo*> visuals;
         {
             std::lock_guard<std::mutex> lock( DestroyedMutex );
             meshes.swap( DestroyedMeshes );
+            visuals.swap( DestroyedVisuals );
         }
+        for ( const MeshVisualInfo* visual : visuals ) {
+            if ( auto v = Visuals.find( visual ); v != Visuals.end() ) {
+                for ( const auto& g : v->second.Geoms ) MeshToVisual.erase( g.Mesh );
+                FreeDeferred( v->second.Mem );
+                Visuals.erase( v );
+                SceneBlasStale = true;
+            }
+        }
+        visuals.clear();
         for ( const MeshInfo* mesh : meshes ) {
             if ( auto it = Attachments.find( mesh ); it != Attachments.end() ) {
                 FreeDeferred( it->second.Mem );
@@ -1246,7 +1261,7 @@ struct D3D12RayTracing::Impl {
                         nearCount | ( casterOffset << 16 ) };
                 } else if ( !std::exchange( SceneGeomMismatchLogged, true ) ) {
                     Logging::Wrn( "D3D12: RT scene visual {} has {} BLAS geometries but {} templates; it is not ray traced.",
-                        scene.VisualInfo( v )->VisualName, vb->Geoms.size(), nearCount );
+                        scene.VisualInfo( v ) ? scene.VisualInfo( v )->VisualName : std::string( "?" ), vb->Geoms.size(), nearCount );
                 }
             }
             mirror[v] = r;   // write-combined: one sequential store
@@ -1336,7 +1351,7 @@ struct D3D12RayTracing::Impl {
     void AcquirePosed() {
         Rhi::Resource* posed = E.m_SkinnedPosUv.Get();
         if ( PosedInRead || !posed || E.FrameSkelDraws().empty() ) return;
-        Cmd()->TransitionBarrier( posed, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, kPosedRead,
+        Cmd()->TransitionBarrier( posed, D3D12GraphicsEngine::kSkinnedRead, kPosedRead,
             D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, Rhi::kBarrierSyncUnspecified,
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING
             | D3D12_BARRIER_SYNC_PIXEL_SHADING );
@@ -1344,7 +1359,7 @@ struct D3D12RayTracing::Impl {
     }
     void ReleasePosed() {
         if ( !PosedInRead ) return;
-        Cmd()->TransitionBarrier( E.m_SkinnedPosUv.Get(), kPosedRead, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER );
+        Cmd()->TransitionBarrier( E.m_SkinnedPosUv.Get(), kPosedRead, D3D12GraphicsEngine::kSkinnedRead );
         PosedInRead = false;
     }
 
@@ -1390,7 +1405,7 @@ struct D3D12RayTracing::Impl {
         static const float kIdentity[12] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
         AddInstance( WorldBlas.Mem.Address, kIdentity, kWorldInstanceId, 0xFFFFFFFFu, D3D12RayTracing::kMaskWorld );
         uint32_t* worldMats = reinterpret_cast<uint32_t*>( s.RingPtr + kOffWorldMats );
-        for ( size_t i = 0; i < WorldBlas.Materials.size(); ++i ) worldMats[i] = ResolveMaterial( WorldBlas.Materials[i] );
+        for ( size_t i = 0; i < WorldBlas.Materials.size(); ++i ) worldMats[i] = ResolveMaterial( WorldBlas.Materials[i] ) | WorldBlas.MaterialFlags[i];
 
         AcquirePosed();
         CollectVobs( s, vobRadius, indoorVobs );
@@ -1756,4 +1771,9 @@ void D3D12RayTracing::OnLoadWorld() {
 void D3D12RayTracing::OnMeshInfoDestroyed( const MeshInfo* mesh ) {
     std::lock_guard<std::mutex> lock( m->DestroyedMutex );
     m->DestroyedMeshes.push_back( mesh );
+}
+
+void D3D12RayTracing::OnMeshVisualInfoDestroyed( const MeshVisualInfo* visual ) {
+    std::lock_guard<std::mutex> lock( m->DestroyedMutex );
+    m->DestroyedVisuals.push_back( visual );
 }

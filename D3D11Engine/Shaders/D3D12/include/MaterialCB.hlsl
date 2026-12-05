@@ -14,10 +14,20 @@
 #ifndef MATERIALCB_REGISTER
 #define MATERIALCB_REGISTER b6
 #endif
+#ifdef MATERIALCB_STATIC
+// The visibility-buffer resolves (VisResolve*.hlsl) shade many materials in one draw: they set these per pixel from
+// the pixel's draw command instead. Each declaration in MATERIALCB_EXTRA_FIELDS but the first then names its own static.
+static uint MatNormalIndex;
+static uint MatOrmIndex;
+static uint MatDiffuseIndex;
+#ifdef MATERIALCB_EXTRA_FIELDS
+static MATERIALCB_EXTRA_FIELDS
+#endif
+#else
 #ifndef MATERIALCB_EXTRA_FIELDS
 #define MATERIALCB_EXTRA_FIELDS
 #endif
-
 cbuffer MaterialCB : register(MATERIALCB_REGISTER) { uint MatNormalIndex; uint MatOrmIndex; uint MatDiffuseIndex; MATERIALCB_EXTRA_FIELDS };
+#endif
 
 #endif // D3D12_MATERIALCB_HLSL

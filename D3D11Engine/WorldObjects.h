@@ -8,6 +8,7 @@
 #include "ConstantBufferStructs.h"
 #include "BaseShadowedPointLight.h"
 #include "GfxVertexBuffer.h"
+#include "LifetimeDebug.h"
 
 class zCMaterial;
 class zCPolygon;
@@ -32,6 +33,13 @@ struct ParticleInstanceInfo {
     float3 scale;
     int drawMode; // 0 = billboard, 1 = y-locked billboard, 2 = y-plane, 3 = velo aligned
     float3 velocity;
+};
+
+/** Light given off by one glowing (additive) spell particle effect this frame, see GothicAPI::DrawParticleFX */
+struct EffectLightInfo {
+    DirectX::XMFLOAT3 Position;
+    DirectX::XMFLOAT3 Color;   // linear-ish 0..1.5, as a zCVobLight colour * the renderers' light factor
+    float Radius;
 };
 
 /** Mutable per-particle data, updated every frame by the advance CS/VS. */
@@ -109,12 +117,14 @@ struct MeshInfo {
     MeshInfo& operator=(const MeshInfo& other) = delete;
 
     virtual ~MeshInfo();
+    LIFETIME_TRACKED_DELETE
 
     /** Creates buffers for this mesh info */
     XRESULT Create( ExVertexStruct* vertices, unsigned int numVertices, VERTEX_INDEX* indices, unsigned int numIndices );
 
     GfxVertexBuffer* GetMeshVertexBuffer() const { return MeshVertexBuffer.get(); }
     GfxVertexBuffer* GetMeshPositionBuffer() const { return MeshPositionBuffer.get(); }
+    GfxVertexBuffer* GetMeshTessBuffer() const { return MeshTessBuffer.get(); }
     GfxVertexBuffer* GetMeshIndexBuffer() const { return MeshIndexBuffer.get(); }
     GfxVertexBuffer* GetMeshShadowIndexBuffer() const { return MeshShadowIndexBuffer.get(); }
 
@@ -129,6 +139,8 @@ struct MeshInfo {
     // ordering. Bound for opaque depth/shadow passes to cut vertex-fetch bandwidth (~3.6x vs the
     // full 44-byte stream). Currently only populated for the wrapped world mesh. May be nullptr.
     std::unique_ptr<GfxVertexBuffer> MeshPositionBuffer;
+    // Welded smoothing stream for world tessellation, 2 x uint32 per wrapped vertex. Modern backends only; may be nullptr.
+    std::unique_ptr<GfxVertexBuffer> MeshTessBuffer;
     std::unique_ptr<GfxVertexBuffer> MeshIndexBuffer;
     std::unique_ptr<GfxVertexBuffer> MeshShadowIndexBuffer;
     std::vector<ExVertexStruct> Vertices;
@@ -186,6 +198,10 @@ struct WorldMeshInfo : public MeshInfo {
     unsigned int BaseShadowIndexLocation;
     // First vertex in the wrapped world vertex buffer (its indices are already offset by it)
     unsigned int BaseVertexLocation = 0;
+    // Its vertices there: [BaseVertexLocation, BaseVertexLocation + VertexCount). Kept when the CPU copy is gone.
+    unsigned int VertexCount = 0;
+    // Index in WorldTessOverrides' table (UINT_MAX: none, e.g. dead load paths or D3D11)
+    unsigned int TessMeshIndex = UINT_MAX;
 
     /** Spatial partition of this mesh's triangles (see WorldConverter::ClusterWorldMeshTriangles).
         Empty means "draw the whole mesh", not "draw nothing". */
@@ -241,6 +257,7 @@ struct SkeletalMeshInfo {
     SkeletalMeshInfo& operator=(const SkeletalMeshInfo& other) = delete;
 
     ~SkeletalMeshInfo();
+    LIFETIME_TRACKED_DELETE
 
     std::unique_ptr<GfxVertexBuffer> MeshVertexBuffer;
     std::unique_ptr<GfxVertexBuffer> MeshIndexBuffer;
@@ -274,6 +291,7 @@ struct BaseVisualInfo {
     virtual ~BaseVisualInfo() {
         Meshes.clear();
     }
+    LIFETIME_TRACKED_DELETE
 
     std::map<zCMaterial*, std::vector<std::unique_ptr<MeshInfo>>> Meshes;
 
@@ -324,6 +342,11 @@ struct MeshVisualInfo : public BaseVisualInfo {
 
     /** Out of line because it releases RestVisual back to the SharedVisualRegistry. */
     ~MeshVisualInfo() override;
+
+    /** -GSTRESSPOISONVISUALS (testing only): a deleted MeshVisualInfo is filled with 0xDD and never handed back to
+        the heap, so any later read through a stale pointer faults at once instead of only when the memory happens
+        to be reused. Otherwise the plain global delete. */
+    static void operator delete( void* p, size_t size );
 
     /** Starts a new frame for this mesh */
     void StartNewFrame() {
@@ -411,6 +434,7 @@ struct BaseVobInfo {
     BaseVobInfo& operator=(const BaseVobInfo& other) = delete;
     
     virtual ~BaseVobInfo() = default;
+    LIFETIME_TRACKED_DELETE
     /** Visual for this vob */
     BaseVisualInfo* VisualInfo;
 
@@ -535,6 +559,7 @@ struct VobLightInfo {
     VobLightInfo& operator=(const VobLightInfo& other) = delete;
 
     ~VobLightInfo() = default;
+    LIFETIME_TRACKED_DELETE
 
     /** Vob the data came from */
     zCVobLight* Vob;
@@ -673,5 +698,14 @@ struct TransparencyVobInfo {
     SkeletalVobInfo* skeletalVob;
     VobInfo* normalVob;
 };
+
+// LIFETIME_TRACKED_DELETE frees with the plain (not the aligned) operator delete.
+static_assert( alignof( MeshInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( SkeletalMeshInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( MeshVisualInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( SkeletalMeshVisualInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( VobInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( SkeletalVobInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
+static_assert( alignof( VobLightInfo ) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__ );
 
 #pragma warning( pop )

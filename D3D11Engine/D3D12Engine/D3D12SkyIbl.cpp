@@ -256,11 +256,12 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
     const bool sunUp = ( lp.y > 0.0f );
     const float rain = Engine::GAPI->GetRainFXWeight();
     const float sunStrength = set.SunLightStrength
-        + ( set.RainSunLightStrength - set.SunLightStrength ) * std::min( 1.0f, rain * 2.0f );
+        + ( set.RainSunLightStrength - set.SunLightStrength ) * Engine::GAPI->GetSky()->GetSunDimWeight( rain );
 
     p.SunDir = m_ShadowMap.GetSunDirWS();
-    p.SunColor = SrgbToLinear3( XMFLOAT3( set.SunLightColor.x, set.SunLightColor.y, set.SunLightColor.z ) );
-    p.SunIntensity = sunUp ? sunStrength : 0.0f;
+    const TimeOfDayGrade& tod = Engine::GAPI->GetSky()->GetTimeOfDayGrade();
+    p.SunColor = SrgbToLinear3( Engine::GAPI->GetSky()->GradeSunColor( XMFLOAT3( set.SunLightColor.x, set.SunLightColor.y, set.SunLightColor.z ) ) );
+    p.SunIntensity = sunUp ? sunStrength * tod.SunIntensityScale : 0.0f;
 
     // Gamma-encoded 0..1 sources. NOTHING is scaled here: every tint/fraction below is applied AFTER the sRGB
     // decode, because a factor applied to a gamma-encoded value lands as roughly its 2.2nd power in linear light
@@ -287,7 +288,19 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
         haveZenith = ( zenithSrgb.x + zenithSrgb.y + zenithSrgb.z >= 0.01f );
     }
 
-    const XMFLOAT3 horizonLin = SrgbToLinear3( horizonSrgb );
+    XMFLOAT3 horizonLin = SrgbToLinear3( horizonSrgb );
+    // Time of day: the low sky takes on part of the haze's dawn/dusk warmth or blue-hour cool, so the ambient
+    // light follows the colour temperature too. Luminance is kept; inert at midday, indoors and on D3D11.
+    if ( tod.Active && tod.FogWeight > 0.0f ) {
+        XMFLOAT3 hue( tod.FogChroma.x * tod.FogChroma.x, tod.FogChroma.y * tod.FogChroma.y, tod.FogChroma.z * tod.FogChroma.z );
+        const float hueLum = 0.2126f * hue.x + 0.7152f * hue.y + 0.0722f * hue.z;
+        const float k = 0.5f * tod.FogWeight;
+        if ( hueLum > 1e-4f ) {
+            horizonLin = XMFLOAT3( horizonLin.x * ( 1.0f + ( hue.x / hueLum - 1.0f ) * k ),
+                                   horizonLin.y * ( 1.0f + ( hue.y / hueLum - 1.0f ) * k ),
+                                   horizonLin.z * ( 1.0f + ( hue.z / hueLum - 1.0f ) * k ) );
+        }
+    }
     const XMFLOAT3 zenithLin = haveZenith
         ? SrgbToLinear3( zenithSrgb )
         : XMFLOAT3( horizonLin.x * 0.55f, horizonLin.y * 0.75f, horizonLin.z );   // blue-shifted fallback
@@ -329,12 +342,13 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
     p.Ground = MaxFloor3( groundLin, Scale3( floorCol, 0.5f ) );
 
     // Rain flattens the sky toward grey; the dome only drives the IBL while it is the sky actually drawn.
-    p.Overcast = kOvercastDesaturation * std::min( 1.0f, rain * 2.0f );
+    p.Overcast = kOvercastDesaturation * Engine::GAPI->GetSky()->GetSunDimWeight( rain );
     const AtmosphereConstantBuffer& atmo = Engine::GAPI->GetSky()->GetAtmosphereCB();
     p.Atmosphere = set.AtmosphericScattering && !p.Indoor && m_SkyCBMapped[m_FrameIndex]
         && atmo.AC_CameraHeight < atmo.AC_OuterRadius;
     p.AtmoLightPos = XMFLOAT3( atmo.AC_LightPos.x, atmo.AC_LightPos.y, atmo.AC_LightPos.z );
     p.AtmoWavelength = XMFLOAT3( atmo.AC_Wavelength.x, atmo.AC_Wavelength.y, atmo.AC_Wavelength.z );
+    p.SkyCoupling = Engine::GAPI->GetSky()->GetSkyCoupling();
 
     // --- Dirty check --------------------------------------------------------------------------------------
     // Colours move continuously through Gothic's day cycle, so an exact compare would rebuild every frame. The
@@ -353,6 +367,7 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
         || std::fabs( p.SunIntensity - m_SkyLastParams.SunIntensity ) > 0.01f
         || std::fabs( p.Overcast - m_SkyLastParams.Overcast ) > 0.01f
         || p.Atmosphere != m_SkyLastParams.Atmosphere
+        || std::fabs( p.SkyCoupling - m_SkyLastParams.SkyCoupling ) > 0.01f
         || ( p.Atmosphere && ( !NearlyEqual3( p.AtmoLightPos, m_SkyLastParams.AtmoLightPos, 0.01f )
                             || !NearlyEqual3( p.AtmoWavelength, m_SkyLastParams.AtmoWavelength, 0.001f ) ) );
     if ( !dirty ) return;
@@ -380,7 +395,7 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
         float SunDir[3];   float SunLobeIntensity;
         float SunColor[3]; float FaceSize;
         float AtmoBlend;   float Overcast;
-        float AtmoMieG;    float _pad;
+        float AtmoMieG;    float AtmoDusk;
     } rcb = {};
     rcb.Zenith[0] = p.Zenith.x; rcb.Zenith[1] = p.Zenith.y; rcb.Zenith[2] = p.Zenith.z;
     rcb.Horizon[0] = p.Horizon.x; rcb.Horizon[1] = p.Horizon.y; rcb.Horizon[2] = p.Horizon.z;
@@ -398,6 +413,7 @@ void D3D12GraphicsEngine::RenderSkyIBL() {
     rcb.AtmoBlend = p.Atmosphere ? 1.0f : 0.0f;
     rcb.Overcast = p.Overcast;
     rcb.AtmoMieG = std::copysign( std::min( std::fabs( atmo.AC_g ), kIblMieG ), atmo.AC_g );
+    rcb.AtmoDusk = p.SkyCoupling;
     static_assert( sizeof( SkyRadianceCB ) == 24 * sizeof( float ), "SkyRadianceCB must match the 24 root constants" );
 
     // b2 must always be bound; without the dome it points at the shadow CB and the shader never reads it.

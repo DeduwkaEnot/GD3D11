@@ -78,8 +78,14 @@ public:
     /** The vob left its leaf (it moved) or the world: it stops drawing from the table. True when it was a table
         slot; `bakedSphere` then gets its load-time bounds, which point-light cubes may have baked. */
     bool OnVobLeft( const zCVob* vob, DirectX::XMFLOAT4* bakedSphere = nullptr );
+    /** Called from ~MeshVisualInfo (any thread) before the visual is freed. The table keeps raw MeshVisualInfo*
+        for its visuals; this one stops being read: Info goes null and the visual stops drawing. Applied at once on
+        the main thread, otherwise at the next BeginFrame (by address only - the pointer is never read again). */
+    void ForgetVisual( const MeshVisualInfo* visual );
     /** A bindless slot was freed; templates naming it stop drawing until the visual is re-resolved. */
     void OnSrvSlotFreed( UINT slot );
+    /** A MaterialInfo changed (per-material roughness): every ready visual is queued for a template re-resolve. */
+    void InvalidateMaterials();
     /** Re-uploads every static VOB instance (their colors carry the static-light far field). */
     void RewriteVobInstances();
 
@@ -105,6 +111,13 @@ public:
     /** Static VOBs the CPU path still draws: floating plants, visual alpha, visuals with a blended material. */
     const std::vector<VobInfo*>& CpuVobs() const { return m_CpuVobs; }
     uint32_t SlotOf( const zCVob* vob ) const;
+    /** The live vobs drawn through a visual's slots (empty for a MOB visual). */
+    void SlotVobs( uint32_t visual, std::vector<VobInfo*>& out ) const;
+    /** The live MOB snapshots drawn through a MOB visual's slots: whose they are, and where the node sits. */
+    struct MobSlotRef { SkeletalVobInfo* Mob; DirectX::XMFLOAT3X4 World; };
+    void SlotMobs( uint32_t visual, std::vector<MobSlotRef>& out ) const;
+    /** Where a MOB's live snapshot node meshes sit (their instance translations); empty while it is on the CPU path. */
+    void MobNodePositions( const SkeletalVobInfo* mob, std::vector<DirectX::XMFLOAT3>& out ) const;
 
     Rhi::Resource* Table() const { return m_Table.Get(); }
     Rhi::Resource* Records() const { return m_Records.Get(); }
@@ -137,7 +150,7 @@ public:
     static constexpr UINT kPointViews = 16;                 // static cube bakes per frame
     static constexpr UINT kPointInstanceCapacity = 4096;    // instances per view
     static constexpr UINT kPointCommandCapacity = 4096;     // commands per list (opaque, alpha) per view
-    static constexpr UINT kPointCommandStride = 24;         // D3D12PointShadows' PointShadowCasterCommand
+    static constexpr UINT kPointCommandStride = 32;         // D3D12PointShadows' PointShadowCasterCommand
     Rhi::Resource* PointInstances() const { return m_PointInstances.Get(); }
     UINT PointInstanceBytes() const { return kPointViews * kPointInstanceCapacity * kCasterInstanceStride; }
     Rhi::Resource* PointCounts() const { return m_PointCounts.Get(); }
@@ -149,10 +162,10 @@ public:
     // Resource states between the cull, the command build, the feedback copy and the draws.
     bool CountsReadable = false;   // NON_PIXEL_SHADER_RESOURCE | COPY_SOURCE, else UNORDERED_ACCESS
     bool ArgsDrawable = false;     // Args + ArgCount in INDIRECT_ARGUMENT, else UNORDERED_ACCESS
-    bool CasterInstancesDrawable = false;   // VERTEX_AND_CONSTANT_BUFFER, else UNORDERED_ACCESS
+    bool CasterInstancesDrawable = false;   // kVobInstanceRead, else UNORDERED_ACCESS
     bool CasterCountsReadable = false;      // NON_PIXEL_SHADER_RESOURCE, else UNORDERED_ACCESS
     bool CasterArgsDrawable = false;        // CasterArgs + CasterArgCount in INDIRECT_ARGUMENT, else UNORDERED_ACCESS
-    bool PointInstancesDrawable = false;    // VERTEX_AND_CONSTANT_BUFFER, else UNORDERED_ACCESS
+    bool PointInstancesDrawable = false;    // kVobInstanceRead, else UNORDERED_ACCESS
     bool PointCountsReadable = false;       // NON_PIXEL_SHADER_RESOURCE, else UNORDERED_ACCESS
     bool PointArgsDrawable = false;         // PointArgs + PointArgCount in INDIRECT_ARGUMENT, else UNORDERED_ACCESS
 
@@ -223,8 +236,12 @@ void MoveVisualToCpu( uint32_t v );
     void ProcessFeedback();
     void Unready( uint32_t v );
     bool UploadDirty( Rhi::CmdList& cmd );
+    void DetachVisual( const MeshVisualInfo* visual );   // main thread: see ForgetVisual
+    void ApplyDestroyedVisuals();
 
     D3D12GraphicsEngine& m_E;
+    std::mutex m_DestroyedMutex;
+    std::vector<const MeshVisualInfo*> m_DestroyedVisuals;   // ForgetVisual off the main thread, for BeginFrame
     bool m_Built = false;
     bool m_BuildFailed = false;
     // Settings the table and the templates were built for; a change rebuilds everything.
@@ -278,6 +295,10 @@ void MoveVisualToCpu( uint32_t v );
     static constexpr UINT kStagingBytes = 128 * 1024;
     Microsoft::WRL::ComPtr<Rhi::Resource> m_Staging[kFrames];
     uint8_t* m_StagingPtr[kFrames] = {};
+    // UploadDirty's fill level of the current frame's staging slot (it runs more than once a frame).
+    UINT m_StagingCursor = 0;
+    UINT m_StagingFrameIndex = UINT_MAX;
+    size_t m_StagingFrameNumber = 0;
     Microsoft::WRL::ComPtr<Rhi::Resource> m_Readback[kFrames];
     const uint32_t* m_ReadbackPtr[kFrames] = {};
     UINT m_ReadbackVisuals[kFrames] = {};   // visual count the copy into this slot covered, 0 = none

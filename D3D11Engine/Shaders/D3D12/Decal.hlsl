@@ -58,6 +58,28 @@ struct VS_IN
     row_major float4x4 iworld : INSTANCE_WORLD_MATRIX;
     float4   icolor : INSTANCE_COLOR;          // .a = ghost alpha, .r = shade-lit flag, .gb unused
 };
+// VERTEX_PULL: the shared 20 B quad ({pos, uv}, 6 verts) and the frame's 80 B DecalInstanceInfo ring ({row_major world, color}) are root
+// SRVs bound at offset 0; b8 = the draw's instance element (SV_InstanceID excludes StartInstanceLocation).
+#ifdef VERTEX_PULL
+#include "include/VertexFetch.hlsl"
+ByteAddressBuffer DecalQuadVb    : register(t6);
+ByteAddressBuffer DecalInstances : register(t7);
+cbuffer DecalPullCB : register(b8) { uint DecalInstanceBase; };
+struct VS_ENTRY_IN { uint vid : SV_VertexID; uint iid : SV_InstanceID; };
+VS_IN FetchDecal( VS_ENTRY_IN e )
+{
+    const uint a = ( DecalInstanceBase + e.iid ) * 80;
+    VS_IN i;
+    LoadPosUv( DecalQuadVb, VF_POSED, e.vid, i.pos, i.uv );
+    i.iworld = LoadFloat4x4Rows( DecalInstances, a );
+    i.icolor = asfloat( DecalInstances.Load4( a + 64 ) );
+    return i;
+}
+#else
+typedef VS_IN VS_ENTRY_IN;
+VS_IN FetchDecal( VS_ENTRY_IN e ) { return e; }
+#endif
+
 struct VS_OUT
 {
     float4 clip    : SV_POSITION;
@@ -69,8 +91,9 @@ struct VS_OUT
     float  lit     : TEXCOORD5;
 };
 
-VS_OUT VSMain( VS_IN i )
+VS_OUT VSMain( VS_ENTRY_IN e )
 {
+    const VS_IN i = FetchDecal( e );
     VS_OUT o;
     float3 worldPos = mul( i.iworld, float4( i.pos, 1.0 ) ).xyz;
     o.clip  = mul( float4( worldPos, 1.0 ), ViewProj );
@@ -102,6 +125,7 @@ float3 ShadeDecal( float3 albedo, float3 wpos, float3 nrm, float3 svpos, uint2 r
     // AO terms it feeds inside ComputeSunLightingPBR (lerp(1, vertLighting, strength) == 1).
     float3 rgb = ComputeSunLightingPBR( wpos, N, albedo, 1.0, shadow,
                                         kDecalRoughness, kDecalMetallic, kDecalAO, ssao );
+    rgb += albedo * ( ( 1.0 - kDecalMetallic ) * kDecalAO * ssao ) * SampleScreenSpaceGI( svpos );   // screen-space GI bounce
     rgb += AccumTiledPointLights( svpos, wpos, N, albedo, kDecalRoughness, kDecalMetallic, rtMask );
     return rgb;
 }
@@ -114,7 +138,7 @@ float4 PSMainLit( VS_OUT i ) : SV_TARGET   // opaque / alpha-test cutout, fully 
     float3 rgb = ShadeDecal( SrgbToLinear( t.rgb ), i.wpos, i.wnrm, i.clip.xyz, LoadRtShadowMask( i.clip.xy ) );
     // Distance fog, like every other opaque surface (D3D11 draws this pass with PS_World_NoMV, which fogs).
     float f = saturate( ( i.fogDist - FogNear ) / max( 1.0, FogFar - FogNear ) );
-    return float4( lerp( rgb, SrgbToLinear( FogColor ), f ), 1.0 );
+    return float4( lerp( rgb, SrgbToLinear( FogColor ) + FogProbeLight( i.wpos, CamPosWS, f ), f ), 1.0 );
 }
 
 float4 PSMainBlend( VS_OUT i ) : SV_TARGET // transparent — the PSO blend state picks add/alpha/modulate

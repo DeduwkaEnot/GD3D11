@@ -968,7 +968,7 @@ XRESULT D3D11GraphicsEngine::SetWindow( HWND hWnd ) {
         Logging::Inf( "Creating swapchain" );
         CommonSetWindow( hWnd );
 
-        const INT2 res = Resolution;
+        INT2 res = Resolution;
 
 #ifdef BUILD_SPACER
         RECT r;
@@ -976,6 +976,9 @@ XRESULT D3D11GraphicsEngine::SetWindow( HWND hWnd ) {
 
         res.x = r.right;
         res.y = r.bottom;
+#else
+        // The player's choice; OnResize clamps what actually gets used to the window's monitor.
+        SetPreferredResolution( res );
 #endif
         if ( res.x != 0 && res.y != 0 ) OnResize( res );
     }
@@ -1213,6 +1216,18 @@ XRESULT D3D11GraphicsEngine::RecreateBuffers() {
 /** Called on window resize/resolution change */
 XRESULT D3D11GraphicsEngine::OnResize( INT2 newSize ) {
     HRESULT hr;
+#ifndef BUILD_SPACER
+    // Never bigger than the monitor the window is on (a 4K ini on a 1080p monitor, the window moved to a
+    // smaller monitor). Exclusive fullscreen picks its own display mode, so the desktop size doesn't apply.
+    if ( !IsExclusiveFullscreen() ) {
+        const INT2 clamped = ClampToOutputMonitor( newSize );
+        if ( clamped != newSize ) {
+            Logging::Wrn( "D3D11GraphicsEngine::OnResize: requested {}x{} exceeds the monitor's resolution — using {}x{}.",
+                newSize.x, newSize.y, clamped.x, clamped.y );
+            newSize = clamped;
+        }
+    }
+#endif
     if ( memcmp( &Resolution, &newSize, sizeof( newSize ) ) == 0 && SwapChain.Get() )
         return XR_SUCCESS;  // Don't resize if we don't have to
 
@@ -1248,27 +1263,18 @@ XRESULT D3D11GraphicsEngine::OnResize( INT2 newSize ) {
         newMode.Format = DXGI_FORMAT_ENGINE_SWAPCHAIN ;
         SwapChain->ResizeTarget( &newMode );
 
-        RECT desktopRect;
-        GetClientRect( GetDesktopWindow(), &desktopRect );
-        SetWindowPos( m_OutputWindow, nullptr, 0, 0, desktopRect.right, desktopRect.bottom, SWP_SHOWWINDOW );
+        RECT monitorRect = {};
+        GetOutputMonitorRects( monitorRect );
+        SetWindowPos( m_OutputWindow, nullptr, monitorRect.left, monitorRect.top,
+            monitorRect.right - monitorRect.left, monitorRect.bottom - monitorRect.top,
+            IsOutputWindowRevealed() ? SWP_SHOWWINDOW : SWP_NOACTIVATE );
     } else if ( Engine::GAPI->GetRendererState().RendererSettings.StretchWindow ) {
-        RECT desktopRect;
-        GetClientRect( GetDesktopWindow(), &desktopRect );
-        ApplyWindowStyle( WindowModes::WINDOW_MODE_FULLSCREEN_BORDERLESS, RECT{ 0, 0, desktopRect.right, desktopRect.bottom } );
+        // Fullscreen borderless: cover the window's monitor, the swapchain stretches onto it.
+        PlaceOutputWindow( bbres, true );
     } else {
-        RECT desktopRect;
-        GetClientRect( GetDesktopWindow(), &desktopRect );
-
-        auto isFullScreenWindow = bbres.x == desktopRect.right && bbres.y == desktopRect.bottom;
-
-        RECT rect;
-        RECT targetRect;
-        if ( GetWindowRect( m_OutputWindow, &rect ) && !isFullScreenWindow ) {
-            targetRect = RECT{ rect.left, rect.top, rect.left + bbres.x, rect.top + bbres.y };
-        } else {
-            targetRect = RECT{ 0, 0, bbres.x, bbres.y };
-        }
-        ApplyWindowStyle( isFullScreenWindow ? WindowModes::WINDOW_MODE_FULLSCREEN_BORDERLESS : WindowModes::WINDOW_MODE_WINDOWED, targetRect );
+        // Windowed: a client area of exactly the backbuffer size (borderless when that is the whole monitor).
+        const INT2 monitorSize = GetOutputMonitorSize();
+        PlaceOutputWindow( bbres, bbres.x >= monitorSize.x && bbres.y >= monitorSize.y );
     }
 #endif
 
@@ -1384,6 +1390,8 @@ XRESULT D3D11GraphicsEngine::OnResize( INT2 newSize ) {
                 newMode.RefreshRate.Denominator = CachedRefreshRate.Denominator;
                 newMode.Format = DXGI_FORMAT_ENGINE_SWAPCHAIN ;
                 SwapChain->ResizeTarget( &newMode );
+                // Exclusive fullscreen needs a visible window to take over the output.
+                RevealOutputWindow();
                 SwapChain->SetFullscreenState( true, nullptr );
             }
         }
@@ -1606,6 +1614,9 @@ XRESULT D3D11GraphicsEngine::OnBeginFrame() {
         ? ResolvedDrawMultiIndexedInstancedIndirect
         : Stub_DrawMultiIndexedInstancedIndirect;
 
+    // Retargets m_NewResolution when the window moved to another monitor (and re-acquires input after activation).
+    UpdateOutputWindow( m_NewResolution );
+
     if (m_NewResolution != Resolution) {
         OnResize(m_NewResolution);
     } else if ( currentWindowMode && lastWindowMode != currentWindowMode) {
@@ -1666,7 +1677,7 @@ XRESULT D3D11GraphicsEngine::OnBeginFrame() {
     SteamOverlay::Update();
 #ifdef BUILD_1_12F
     // Some shitty workaround for weird hidden window bug that happen on d3d11 renderer
-    if ( !(GetWindowLongA( m_OutputWindow, GWL_STYLE ) & WS_VISIBLE) ) {
+    if ( IsOutputWindowRevealed() && !(GetWindowLongA( m_OutputWindow, GWL_STYLE ) & WS_VISIBLE) ) {
         ShowWindow( m_OutputWindow, SW_SHOW );
     }
 #endif
@@ -1992,6 +2003,11 @@ XRESULT D3D11GraphicsEngine::Present() {
     }
 
     LogDebugLayerMessages();
+
+    if ( SUCCEEDED( hr ) ) {
+        // The first presented frame shows the (until now hidden) window.
+        OnOutputPresented();
+    }
 
     if ( hr == DXGI_ERROR_DEVICE_REMOVED ) {
         switch ( GetDevice()->GetDeviceRemovedReason() ) {
@@ -4086,7 +4102,7 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
             float4 fogColor = isIndoorWorld
                 ? float4( 0.0f, 0.0f, 0.0f, 0.0f )
                 : float4( rendererState.RendererSettings.AtmosphericScattering
-                    ? rendererState.RendererSettings.FogColorMod
+                    ? Engine::GAPI->GetSky()->GetWeatherFogColorMod( rendererState.RendererSettings.FogColorMod )
                     : rendererState.GraphicsState.FF_FogColor, 0.0f );
             GetContext()->ClearRenderTargetView( graph.GetPhysicalTexture( colorResource )->GetRenderTargetView().Get(), reinterpret_cast<const float*>(&fogColor) );
         };
@@ -5795,6 +5811,9 @@ void D3D11GraphicsEngine::DrawWaterSurfaces() {
         for ( int c = 0; c < cascades.count; ++c ) oc.Tile[c] = cascades.c[c].length;
         oc.Params[0] = static_cast<float>( cascades.size );
         oc.Params[1] = OceanFFT::UnitsPerMetre;
+        oc.Params[3] = Engine::GAPI->GetTimeSeconds();   // PS_Water's RI_Time: the shore swell must match its normals
+        oc.Direction[0] = OceanFFT::GetSurface().WindDrift();
+        oc.Direction[1] = OceanFFT::GetSurface().SwellHeight();
         if ( ShoreField* shoreField = Engine::GAPI->GetShoreField() ) {
             oceanShoreSrv = D3D11Texture::From( shoreField->GetTexture() )->GetShaderResourceView().Get();
             const XMFLOAT4 map = shoreField->GetMapping();
@@ -6096,6 +6115,37 @@ namespace ShadowCasting {
     }
 }
 
+/** SUN_BLOCKER shells (MaterialInfo::MT_SunBlocker) cast from both sides. The world casters cull front faces, so a
+    single-layer shell whose faces point at the sun drew nothing and the sun went straight through it. Depth only,
+    no pixel shader; leaves VS_ExPacked bound and the caller's cull mode restored. True when anything was drawn. */
+bool D3D11GraphicsEngine::ShadowPass_DrawSunBlockers( const std::vector<WorldMeshInfo*>& sunBlockers )
+{
+    if ( sunBlockers.empty() ) return false;
+    MeshInfo* wrappedWorldMesh = Engine::GAPI->GetWrappedWorldMesh();
+    if ( !wrappedWorldMesh ) return false;
+
+    TracyD3D11ZoneCGX( "ShadowPass_DrawSunBlockers" );
+    auto& rasterizerState = Engine::GAPI->GetRendererState().RasterizerState;
+    const auto previousCull = rasterizerState.CullMode;
+    rasterizerState.CullMode = GothicRasterizerStateInfo::CM_CULL_NONE;
+    rasterizerState.SetDirty();
+    UpdateRenderStates();
+
+    D3D11PipelineStateCache::SetPixelShader( Context.Get(), nullptr );
+    SetActiveVertexShader( VShaderID::VS_ExPacked );
+    ActiveVS->Apply();
+    BindMaterialFx( nullptr );
+    BindWrappedWorldMeshPacked( wrappedWorldMesh );   // packed VB + 32-bit MeshIndexBuffer
+    for ( WorldMeshInfo* mesh : sunBlockers ) {
+        DrawVertexBufferIndexedUINT( nullptr, nullptr, static_cast<unsigned int>( mesh->Indices.size() ), mesh->BaseIndexLocation );
+    }
+
+    rasterizerState.CullMode = previousCull;
+    rasterizerState.SetDirty();
+    UpdateRenderStates();
+    return true;
+}
+
 void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<WorldMeshSectionInfo*>& visibleSections, const Frustum* cullingFrustum )
 {
     TracyD3D11ZoneCGX( "ShadowPass_DrawWorldMesh_Indirect" );
@@ -6117,8 +6167,10 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<W
     // Collect all meshes first, then batch by alpha requirement.
     static thread_local std::vector<D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS> opaqueDrawArgs;
     static thread_local std::vector<std::tuple<zCTexture*, MeshInfo*, zCMaterial*>> alphaMeshes;
+    static thread_local std::vector<WorldMeshInfo*> sunBlockers;
     opaqueDrawArgs.clear();
     alphaMeshes.clear();
+    sunBlockers.clear();
     if ( opaqueDrawArgs.capacity() == 0 ) {
         opaqueDrawArgs.reserve( 4096 );
         alphaMeshes.reserve( 512 );
@@ -6129,7 +6181,8 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<W
         auto _scopeClassify = RecordGraphicsEvent( GE_NAME( "ShadowPass_DrawWorldMesh_Indirect::Classify" ) );
         for ( const WorldMeshSectionInfo* section : visibleSections ) {
             for ( const auto& meshPair : section->WorldMeshes ) {
-                if ( meshPair.first.Info->MaterialType != MaterialInfo::MT_None )
+                const auto materialType = meshPair.first.Info->MaterialType;
+                if ( materialType != MaterialInfo::MT_None && materialType != MaterialInfo::MT_SunBlocker )
                     continue;
 
                 WorldMeshInfo* mesh = meshPair.second;
@@ -6141,6 +6194,11 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<W
                 if ( (meshPair.first.Material->GetAlphaFunc() > zMAT_ALPHA_FUNC_NONE &&
                     meshPair.first.Material->GetAlphaFunc() != zMAT_ALPHA_FUNC_TEST)
                         || (meshPair.first.Material->GetAlphaFunc() == 0 && zColor( meshPair.first.Material->GetColor() ).bgra.alpha < 255) ) {
+                    continue;
+                }
+
+                if ( materialType == MaterialInfo::MT_SunBlocker ) {
+                    sunBlockers.push_back( mesh );
                     continue;
                 }
 
@@ -6172,7 +6230,7 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<W
 
     MeshInfo* wrappedWorldMesh = Engine::GAPI->GetWrappedWorldMesh();
 
-    if ( opaqueDrawArgs.empty() && alphaMeshes.empty() ) {
+    if ( opaqueDrawArgs.empty() && alphaMeshes.empty() && sunBlockers.empty() ) {
         return;
     }
 
@@ -6218,6 +6276,8 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh_Indirect( const std::vector<W
                 sizeof( D3D11_DRAW_INDEXED_INSTANCED_INDIRECT_ARGS ) );
         }
     }
+
+    if ( ShadowPass_DrawSunBlockers( sunBlockers ) ) swappedToDepthVS = true;
 
     if ( !alphaMeshes.empty() ) {
         TracyD3D11ZoneCGX( "ShadowPass_DrawWorldMesh_Indirect::AlphaSubmission" );
@@ -6270,8 +6330,10 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
 
     static thread_local std::vector<WorldMeshInfo*> opaqueMeshes;
     static thread_local std::vector<std::tuple<zCTexture*, MeshInfo*, zCMaterial*>> alphaMeshes;
+    static thread_local std::vector<WorldMeshInfo*> sunBlockers;
     opaqueMeshes.clear();
     alphaMeshes.clear();
+    sunBlockers.clear();
 
     {
         ZoneScopedN( "ShadowPass_DrawWorldMesh::Classify" );
@@ -6279,7 +6341,8 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
         for ( const WorldMeshSectionInfo* section : visibleSections ) {
             for ( const auto& meshPair : section->WorldMeshes ) {
                 // Skip non-standard materials (water, portals, etc.)
-                if ( meshPair.first.Info->MaterialType != MaterialInfo::MT_None )
+                const auto materialType = meshPair.first.Info->MaterialType;
+                if ( materialType != MaterialInfo::MT_None && materialType != MaterialInfo::MT_SunBlocker )
                     continue;
 
                 if ( cullingFrustum && !Engine::GAPI->IsWorldMeshVisibleInFrustum( meshPair.second, *cullingFrustum ) ) {
@@ -6290,6 +6353,11 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
                 if ( (meshPair.first.Material->GetAlphaFunc() > zMAT_ALPHA_FUNC_NONE &&
                     meshPair.first.Material->GetAlphaFunc() != zMAT_ALPHA_FUNC_TEST)
                         || (meshPair.first.Material->GetAlphaFunc() == 0 && zColor( meshPair.first.Material->GetColor() ).bgra.alpha < 255) ) {
+                    continue;
+                }
+
+                if ( materialType == MaterialInfo::MT_SunBlocker ) {
+                    sunBlockers.push_back( meshPair.second );
                     continue;
                 }
 
@@ -6309,7 +6377,7 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
         }
     }
 
-    if ( opaqueMeshes.empty() && alphaMeshes.empty() ) {
+    if ( opaqueMeshes.empty() && alphaMeshes.empty() && sunBlockers.empty() ) {
         return;
     }
 
@@ -6351,6 +6419,8 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
                 mesh->BaseShadowIndexLocation );
         }
     }
+
+    if ( ShadowPass_DrawSunBlockers( sunBlockers ) ) swappedToDepthVS = true;
 
     // Draw alpha-tested meshes with texture binding
     if ( !alphaMeshes.empty() ) {
@@ -6513,6 +6583,10 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
             static std::vector<SkeletalVobInfo*> _2;
             potentialCasters.reserve( 1024 );
             potentialCasters.clear();
+            // Static only for their capacity: never cleared, they grew by every visible light and skeletal vob
+            // every frame it rained (out of memory in a long session) and kept pointers to freed infos.
+            _1.clear();
+            _2.clear();
 
             LegacyRenderQueueProxy q( potentialCasters, _1, _2 );
             RndCullContext ctx;
@@ -6536,7 +6610,9 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
             ctx.drawFlags.CullVobs = rs.DebugSettings.Culling.CullVobs;
             ctx.drawFlags.CollectIndoorVobs = true;
             ctx.drawFlags.CollectMobs = true;
-            ctx.drawFlags.CollectLights = true;
+            // The rain map needs no lights, and only the main camera pass may create light infos and shadow
+            // cubes (GothicAPI::CollectVisibleVobs).
+            ctx.drawFlags.CollectLights = false;
             Engine::GAPI->CollectVisibleVobs( ctx );
         }
 
@@ -7439,7 +7515,7 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                             MaterialInfo::Buffer b = {};
 
                             b.Color = meshKey.Material->GetColor();
-                            ShaderManager->GetPShader( PShaderID::PS_DiffuseAlphaTest )->UpdateBuffer("MI_MaterialInfo", &b, sizeof(b));
+                            ShaderManager->GetPShader( PShaderID::PS_DiffuseAlphaTest )->UpdateBuffer("MI_MaterialInfo", &b, offsetof(MaterialInfo::Buffer, Roughness));
 
                         } else {
                             continue;
@@ -9735,6 +9811,11 @@ XRESULT D3D11GraphicsEngine::OnVobRemovedFromWorld( zCVob* vob ) {
     return XR_SUCCESS;
 }
 
+void D3D11GraphicsEngine::WaitForVobReaders() {
+    // ThreadedShadowCulling: the cascade cull jobs walk the leaf lists until DrawWorldShadow joins them.
+    if ( ShadowMaps ) ShadowMaps->WaitShadowCullingComplete();
+}
+
 void D3D11GraphicsEngine::OnVobBecameDynamic( zCVob* vob ) {
     // It started moving (a door swinging open, a chest lid), so anything that baked it into a static cube
     // has to let go - the animated pass draws it from now on.
@@ -9818,7 +9899,7 @@ void D3D11GraphicsEngine::SaveScreenshot() {
     texDesc.MiscFlags = 0;
     texDesc.SampleDesc.Count = 1;
     texDesc.SampleDesc.Quality = 0;
-    texDesc.Usage = D3D11_USAGE_IMMUTABLE;
+    texDesc.Usage = D3D11_USAGE_DEFAULT; // IMMUTABLE needs initial data and can't be a CopyResource target
 
     wrl::ComPtr<ID3D11Texture2D> texture;
     LE( GetDevice()->CreateTexture2D( &texDesc, 0, texture.GetAddressOf() ) );
@@ -9873,15 +9954,15 @@ namespace UI::zFont {
         if ( camera ) farZ = camera->GetNearPlane() + 1.0f;
         else                       farZ = 1.0f;
 
-        vertices.resize( str.size() * 6 );
+        // Append (don't overwrite what the caller already has) and only emit quads for visible glyphs:
+        // spaces and newlines used to leave six zeroed/stale vertices behind, and '\n' even drew its glyph.
+        vertices.reserve( vertices.size() + str.size() * 6 );
         for ( size_t i = 0; i < str.size(); ++i ) {
             const unsigned char& c = str[i];
 
             auto topLeft = font->fontuv1[c];
             auto botRight = font->fontuv2[c];
             auto widthPx = static_cast<float>( font->width[c] ) * scale;
-
-            ExVertexStruct* vertex = &vertices[i * 6];
 
             const float widthf = static_cast<float>( widthPx );
             const float heightf = static_cast<float>( font->height ) * scale;
@@ -9890,7 +9971,11 @@ namespace UI::zFont {
             const float miny = static_cast<float>( ypos );
 
             // prepare for next glyph
-            if ( c == '\n' ) { ypos += heightf; xpos = x; } else if ( c == ' ' ) { xpos += widthPx; continue; } else { xpos += widthPx + SpaceBetweenChars; }
+            if ( c == '\n' ) { ypos += heightf; xpos = x; continue; } else if ( c == ' ' ) { xpos += widthPx; continue; } else { xpos += widthPx + SpaceBetweenChars; }
+
+            const size_t baseIdx = vertices.size();
+            vertices.resize( baseIdx + 6 );
+            ExVertexStruct* vertex = &vertices[baseIdx];
 
             const float maxx = (minx + widthf);
             const float maxy = (miny + heightf);

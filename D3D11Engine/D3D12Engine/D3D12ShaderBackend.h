@@ -51,15 +51,81 @@ public:
     // mirroring D3D11's ShaderRegistry normalmappingConfigurationBuilder) that CompileFromFile adds to
     // every compile. The Definition pointers are static literals, so the vector may outlive this call.
     // NOT null-terminated — the caller adds the {nullptr,nullptr} sentinel.
-    static void AppendGlobalMacros( std::vector<D3D_SHADER_MACRO>& list );
+    // fileName/target: the tuning macros below are only appended to the pixel shaders of the files that include the
+    // lit-pass lighting header, so flipping one recompiles those few instead of every shader.
+    static void AppendGlobalMacros( std::vector<D3D_SHADER_MACRO>& list, const std::string& fileName, const char* target );
+
+    // The settings that AppendGlobalMacros turns into shader permutations, packed into one value: a change
+    // means the compiled shaders no longer match (the engine reloads them). CompiledSettingsKey() is the key
+    // of the most recent compile (~0u before the first).
+    static uint32_t SettingsKey( const struct GothicRendererSettings& s );
+    static uint32_t CompiledSettingsKey();
+    // Main thread, once per frame before SettingsKey: notes the first time the scene is wet (rain, or the manual
+    // wetness override). The lit shaders are compiled without the wetness code until then and keep it afterwards
+    // (one reload per session at most).
+    static void ObserveWeather( const struct GothicRendererSettings& s );
 
     // -GPUHEAPCHECK: compiles GD_HEAP() as a checked access (Shaders/D3D12/include/HeapCheck.hlsl). Set before
     // the first compile; the engine enables it once the check buffers exist.
     static void SetHeapCheck( bool enabled );
+    // false: DXIL compiles without -enable-16bit-types and with USE_FP16_LIGHTING=0. Set before the first compile.
+    static void SetNative16Bit( bool enabled );
     static bool IsHeapCheckEnabled();
     // "File.hlsl:Entry" for a GD_SHADER_ID a heap-check report carries.
     static std::string ShaderNameForId( uint32_t id );
 
+    // ---- Background precompilation ---------------------------------------------------------------------
+    // Every CompileFromFile that succeeds is recorded (file, entry, target, caller defines) in a manifest that is
+    // kept in system\GD3D11\cache\ (union over runs; entries whose source file is gone are pruned). StartPrecompile
+    // replays the manifest on worker threads, which only fills the on-disk cache above: the engine's own (serial)
+    // pipeline creation then finds every shader already compiled. The settings-driven shader permutations are
+    // replayed under `settingsKey`, so a settings change or a hot-reload can compile its new permutations in the
+    // background while the old shaders keep rendering, and only swap (cache hits only) once everything is ready.
+    struct PrecompileStatus {
+        bool Active = false;        // workers are running
+        uint32_t Total = 0;         // shaders in this batch
+        uint32_t Done = 0;          // finished (reused from the cache, or compiled)
+        uint32_t Compiled = 0;      // of those, how many needed a real DXC compile
+        uint32_t ElapsedMs = 0;
+        const char* Reason = "";
+    };
+
+    // Starts the workers and returns true, or returns false when there is nothing to do (no manifest yet, or a
+    // batch is already running). `background` lowers the thread priority and leaves cores free for the game.
+    // Main thread only: it reads the shader sources (VDFS is not thread-safe) before the workers start.
+    bool StartPrecompile( const char* reason, bool background, uint32_t settingsKey );
+    // Blocks until the running batch (if any) is finished.
+    static void WaitForPrecompile();
+    // Stops the running batch and joins its threads; engine teardown calls this.
+    static void CancelPrecompile();
+    // Asks the running batch to stop after the shaders in progress, without waiting for it.
+    static void StopPrecompile();
+    static PrecompileStatus GetPrecompileStatus();
+    // Writes the manifest if it gained entries since it was last written (best effort).
+    static void SaveManifest();
+
+    // While held, the sources a precompile batch read stay available to other threads after the batch ends (the
+    // pipeline build that follows it compiles the same shaders from the cache and must not go back to VDFS from a
+    // worker thread). Release when the whole reload is finished.
+    static void HoldSources( bool hold );
+
+    // The pipeline-creation stage that follows a precompile batch on a reload (the engine builds the new pipeline
+    // set on a worker thread and swaps it in). Progress for the overlay; steps are the engine's passes.
+    struct PipelineBuildStatus {
+        bool Active = false;
+        uint32_t Done = 0;
+        uint32_t Total = 0;
+        uint32_t ElapsedMs = 0;
+    };
+    static void BeginPipelineBuild();
+    static void PipelineBuildStep();      // one pass finished (any thread)
+    static void EndPipelineBuild();
+    static PipelineBuildStatus GetPipelineBuildStatus();
+
 private:
+    bool CompileImpl( const std::string& fileName, const char* entryPoint, const char* target, ID3DBlob** ppCode,
+                      const D3D_SHADER_MACRO* defines, bool* outCompiled );
+    static void PrecompileWorker( ShaderIL il, bool background );
+
     ShaderIL m_IL = ShaderIL::DXIL;
 };

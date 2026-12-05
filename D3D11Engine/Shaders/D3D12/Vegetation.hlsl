@@ -9,7 +9,7 @@ cbuffer FrameCB : register(b0) { float4x4 ViewProj; };
 cbuffer GrassCB : register(b1)
 {
     float G_Time;             float G_WindStrength;    float G_HeroAffectStrength; float G_PrevTime;
-    float3 G_PlayerPosWS;     float _gpad1;
+    float3 G_PlayerPosWS;     uint G_DrawKey;   // visibility buffer: kVisKindGrass | the box's index this frame
 };
 #define FOGCB_REGISTER b2
 #include "include/FogCB.hlsl"
@@ -74,6 +74,28 @@ struct VS_IN
     // row k in both DXIL and SPIR-V: DXC's SPIR-V ignores column_major on stage inputs.
     row_major float4x4 iworld : INSTANCE_WORLD_MATRIX;
 };
+// VERTEX_PULL: the entries take SV_VertexID/SV_InstanceID and read the box's mesh VB (20 B {pos, uv}) and its 64 B matrix
+// stream through root SRVs bound at offset 0; every grass draw has base vertex/instance 0.
+#ifdef VERTEX_PULL
+#include "include/VertexFetch.hlsl"
+ByteAddressBuffer GrassMeshVb    : register(t7);
+ByteAddressBuffer GrassInstances : register(t8);
+struct VS_ENTRY_IN { uint vid : SV_VertexID; uint iid : SV_InstanceID; };
+VS_IN FetchGrass( VS_ENTRY_IN e )
+{
+    VS_IN i;
+    LoadPosUv( GrassMeshVb, VF_POSED, e.vid, i.pos, i.uv );
+    i.iworld = LoadFloat4x4Rows( GrassInstances, e.iid * 64 );
+    return i;
+}
+uint GrassInstanceId( VS_ENTRY_IN e ) { return e.iid; }
+#define GRASS_ENTRY_ARGS VS_ENTRY_IN e
+#else
+typedef VS_IN VS_ENTRY_IN;
+VS_IN FetchGrass( VS_ENTRY_IN e ) { return e; }
+#define GRASS_ENTRY_ARGS VS_ENTRY_IN e, uint iid : SV_InstanceID
+#define GrassInstanceId( e ) iid
+#endif
 // `clip` is `precise`: VSMain/VSDepth/VSDepthGBuf independently compute the same `mul(GrassWorldPos(...),
 // ViewProj)`, but nothing guarantees bit-identical FP rounding across separately-compiled entry points -
 // without `precise`, wind-swayed grass could fail the lit pass's GREATER_EQUAL depth test and get clipped.
@@ -102,8 +124,9 @@ float3 GrassWorldPos( VS_IN i, float time )
     return wpos;
 }
 
-VS_OUT VSMain( VS_IN i )
+VS_OUT VSMain( VS_ENTRY_IN e )
 {
+    const VS_IN i = FetchGrass( e );
     VS_OUT o;
     float3 wpos = GrassWorldPos( i, G_Time );
 
@@ -159,9 +182,10 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
     // milder error at that distance than it would be up close.
     float ssao = SampleScreenSpaceAO( i.clip.xy );
     float3 rgb = ComputeSunLightingPBR( i.wpos, N, albedo, 1.0, shadow, 0.9, 0.0, 1.0, ssao, 1.0, 1u );   // grass: leaf foliage
+    rgb += albedo * ssao * SampleScreenSpaceGI( i.clip.xyz );   // screen-space GI bounce
     rgb += AccumTiledPointLights( i.clip.xyz, i.wpos, N, albedo, 0.9, 0.0, rtMask );
     float f = saturate( ( i.fogDist - FogNear ) / max( 1.0, FogFar - FogNear ) );
-    return float4( lerp( rgb, SrgbToLinear( FogColor ), f ), 1.0 );
+    return float4( lerp( rgb, SrgbToLinear( FogColor ) + FogProbeLight( i.wpos, CamPosWS, f ), f ), 1.0 );
 }
 
 // --- Depth-only shadow-caster variant (D3D12GraphicsEngine::CreateGrassShadowCaster/RenderSunShadows) ---
@@ -170,8 +194,9 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
 // view-proj instead of the camera's, b1 = the same GrassCB).
 struct VS_DEPTH_OUT { precise float4 clip : SV_POSITION; float2 uv : TEXCOORD0; };
 
-VS_DEPTH_OUT VSDepth( VS_IN i )
+VS_DEPTH_OUT VSDepth( VS_ENTRY_IN e )
 {
+    const VS_IN i = FetchGrass( e );
     VS_DEPTH_OUT o;
     o.clip = mul( float4( GrassWorldPos( i, G_Time ), 1.0 ), ViewProj );
     o.uv = i.uv;
@@ -203,10 +228,12 @@ struct VS_DEPTH_GBUF_OUT
     float3 wpos     : TEXCOORD1;
     float4 currClip : TEXCOORD2;
     float4 prevClip : TEXCOORD3;
+    nointerpolation uint inst : TEXCOORD4;
 };
 
-VS_DEPTH_GBUF_OUT VSDepthGBuf( VS_IN i )
+VS_DEPTH_GBUF_OUT VSDepthGBuf( GRASS_ENTRY_ARGS )
 {
+    const VS_IN i = FetchGrass( e );
     VS_DEPTH_GBUF_OUT o;
     float3 wpos = GrassWorldPos( i, G_Time );
     o.clip = mul( float4( wpos, 1.0 ), ViewProj );
@@ -220,10 +247,11 @@ VS_DEPTH_GBUF_OUT VSDepthGBuf( VS_IN i )
     // player — a much smaller error than dropping the wind sway's motion entirely.
     o.currClip = mul( float4( wpos, 1.0 ), UnjitteredViewProj );
     o.prevClip = mul( float4( GrassWorldPos( i, G_PrevTime ), 1.0 ), PrevViewProj );
+    o.inst = GrassInstanceId( e );
     return o;
 }
 
-GBUF_OUT PSDepthClipGBuf( VS_DEPTH_GBUF_OUT i )
+GBUF_OUT PSDepthClipGBuf( VS_DEPTH_GBUF_OUT i, uint prim : SV_PrimitiveID )
 {
     clip( tx.Sample( smp, i.uv ).a * 0.7f - 0.5f );   // identical cutout to PSShadowClip/PSMain
 
@@ -235,5 +263,6 @@ GBUF_OUT PSDepthClipGBuf( VS_DEPTH_GBUF_OUT i )
     float3 Ngeo  = ngLen > 1e-6f ? ngRaw / ngLen : float3( 0, 1, 0 );
     if ( dot( Ngeo, CamPosWS - i.wpos ) < 0.0f ) Ngeo = -Ngeo;
 
-    return MakeGBufOut( i.currClip, i.prevClip, normalize( lerp( Ngeo, float3( 0, 1, 0 ), 0.7f ) ) );
+    return MakeGBufOut( i.currClip, i.prevClip, normalize( lerp( Ngeo, float3( 0, 1, 0 ), 0.7f ) ),
+                        VisPackInstanced( G_DrawKey, prim, i.inst ) );
 }

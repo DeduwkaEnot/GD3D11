@@ -13,6 +13,7 @@ cbuffer WindCB : register(b4)
 #include "include/ForwardPlusTypes.hlsl"
 #include "include/LightCB.hlsl"
 #include "include/Wind.hlsl"
+#include "include/VobWind.hlsl"
 
 // Forward+ tiled point lights (root-descriptor SRVs + per-tile grid)
 StructuredBuffer<GPULight>  Lights        : register(t1);
@@ -30,7 +31,11 @@ SamplerComparisonState  shadowCmp : register(s2);
 // whole instanced-VOB pass (color/depth/shadow) submits as one ExecuteIndirect. The classic t0-table PS
 // (PSMain/PSDepthClip/PSShadowClip, used by node attachments) simply never reads the 3rd field.
 // Vob's 4th b6 constant: material color alpha, read only by PSAlphaBlendBindless.
-#define MATERIALCB_EXTRA_FIELDS float MatAlpha;
+#ifdef MATERIALCB_STATIC
+#define MATERIALCB_EXTRA_FIELDS float MatAlpha; static uint MatDrawKey;   // both static (MaterialCB.hlsl)
+#else
+#define MATERIALCB_EXTRA_FIELDS float MatAlpha; uint MatDrawKey;
+#endif
 #include "include/MaterialCB.hlsl"
 #include "include/MaterialFx.hlsl"
 #undef MATERIALCB_EXTRA_FIELDS
@@ -57,25 +62,29 @@ SamplerState smpAoClamp : register(s1);
 // the color pass draws in front of where the (unswayed) prepass depth said it should be.
 // The instance matrices are row_major float3x4 inputs: element k is row k in both DXIL and SPIR-V (DXC's SPIR-V
 // ignores column_major on stage inputs), applied as mul(M, float4(p,1)).
+VobWindParams VobWindFromCB()
+{
+    VobWindParams w;
+    w.Dir = WindDir;
+    w.PlayerPos = WindPlayerPos;
+    w.MinHeight = WindMinHeight;
+    w.MaxHeight = WindMaxHeight;
+    return w;
+}
+
+float3 ApplyVobWindEx( float3 pos, float2 iwind, float3x4 iworld, float time, bool smooth )
+{
+    return VobWindDisplaceEx( pos, iwind, iworld, time, smooth, VobWindFromCB() );
+}
+
 float3 ApplyVobWind( float3 pos, float2 iwind, float3x4 iworld, float time )
 {
-    float3 localPos = pos;
+    return VobWindDisplaceEx( pos, iwind, iworld, time, false, VobWindFromCB() );
+}
 
-    // "Hero moves the bushes": push away from the player, height-masked + distance-falloff. Always evaluated at
-    // the CURRENT player position even when `time` is WindPrevGlobalTime (no previous-frame player position is
-    // tracked) — see VSDepthGBuf for why that's an acceptable, much smaller error than dropping tree sway motion.
-    if ( iwind.y > 0 )
-        localPos += ApplyHeroInfluence( WindPlayerPos, localPos, WindMinHeight, WindMaxHeight, iworld );
-
-    // Tree/flag/leaf sway.
-    if ( iwind.x > 0 )
-    {
-        float heightRange = max( WindMaxHeight - WindMinHeight, 0.001 );
-        float heightNorm  = saturate( ( pos.y - WindMinHeight ) / heightRange );
-        localPos += ApplyTreeWind( pos, normalize( WindDir ), heightNorm, time, iworld, WindMaxHeight, iwind.x );
-    }
-
-    return localPos;
+float3 ApplyVobWindNormal( float3 pos, float3 nrm, float2 iwind, float3x4 iworld, float time )
+{
+    return VobWindNormal( pos, nrm, iwind, iworld, time, VobWindFromCB() );
 }
 
 struct VS_IN
@@ -94,8 +103,28 @@ struct VS_IN
 };
 struct VS_OUT { float4 clip : SV_POSITION; float2 uv : TEXCOORD0; float4 col : TEXCOORD1; float fogDist : TEXCOORD2; float3 wpos : TEXCOORD3; float3 wnrm : TEXCOORD4; float focus : TEXCOORD5; };
 
-VS_OUT VSMain( VS_IN i )
+// VERTEX_PULL: the VS entry points take only the vertex/instance ids and read the arena vertex and the instance record
+// (include/VobVertexPull.hlsl); the body below each entry is shared with the input-assembler variant.
+#ifdef VERTEX_PULL
+#include "include/VobVertexPull.hlsl"
+struct VS_ENTRY_IN { uint vid : SV_VertexID; uint iid : SV_InstanceID; };
+VS_IN FetchVobVertex( VS_ENTRY_IN e )
 {
+    const FetchedVertex v = LoadFull( VobVb(), VF_EX60, VobVertexIndex( e.vid ) );
+    const VobInstance inst = LoadPulledVobInstance( e.iid );
+    VS_IN i;
+    i.pos = v.pos; i.nrm = v.nrm; i.uv = v.uv;
+    i.iworld = inst.world; i.icolor = inst.color; i.iwind = inst.wind; i.igpslot = inst.gpSlot;
+    return i;
+}
+#else
+typedef VS_IN VS_ENTRY_IN;
+VS_IN FetchVobVertex( VS_ENTRY_IN e ) { return e; }
+#endif
+
+VS_OUT VSMain( VS_ENTRY_IN e )
+{
+    const VS_IN i = FetchVobVertex( e );
     VS_OUT o;
     float3 localPos = ApplyVobWind( i.pos, i.iwind, i.iworld, WindGlobalTime );
 
@@ -105,7 +134,7 @@ VS_OUT VSMain( VS_IN i )
     o.uv  = i.uv;
     o.col = i.icolor;
     o.wpos = worldPos;
-    o.wnrm = mul( (float3x3)i.iworld, i.nrm );
+    o.wnrm = mul( (float3x3)i.iworld, ApplyVobWindNormal( i.pos, i.nrm, i.iwind, i.iworld, WindGlobalTime ) );
     o.fogDist = distance(worldPos, CamPosWS);
     o.focus = ( i.igpslot >> 31u ) ? 2.0f : 0.0f;
     return o;
@@ -113,17 +142,18 @@ VS_OUT VSMain( VS_IN i )
 
 float4 PSMain( VS_OUT i ) : SV_TARGET
 {
-    float4 t = tx.Sample( smp, i.uv );
+    const SurfGrad g = SurfGradFromQuad( i.uv, i.wpos );
+    float4 t = tx.SampleGrad( smp, i.uv, g.uvDx, g.uvDy );
     clip( t.a - 0.5 );
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
     if ( MatNormalIndex != 0xffffffff )
     {
         Texture2D nrmTex = GD_HEAP( MatNormalIndex );
-        N = PerturbNormal( N, i.wpos, nrmTex, i.uv, smp );
+        N = PerturbNormal( N, g, nrmTex, i.uv, smp );
     }
     N = BendFoliageNormal( N, BacklitClassOf( MatOrmIndex ), tx, smp );
-    float3 orm = SampleOrm( MatOrmIndex, i.uv );
+    float3 orm = SampleOrm( MatOrmIndex, i.uv, g );
     float3 albedo = SrgbToLinear( t.rgb );
     albedo = DelightDiffuse( albedo );
     float vertLighting = i.col.g;
@@ -135,6 +165,7 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
     float ssao = SampleScreenSpaceAO( i.clip.xy );
     float3 rgb = ComputeSunLightingPBR( i.wpos, N, albedo, vertLighting, shadow, orm.g, orm.b, orm.r, ssao, WetBaseSpecularScale( wet ),
                                         BacklitClassOf( MatOrmIndex ) );
+    rgb += albedo * ( ( 1.0 - orm.b ) * orm.r * ssao ) * SampleScreenSpaceGI( i.clip.xyz );   // screen-space GI bounce
     rgb *= mad(wet.wetness, 0.8 - 1.0, 1.0);
     rgb = ApplyWetCoat( rgb, wet, i.wpos, shadow, vertLighting, orm.r, ssao );
     rgb += AccumTiledPointLights( i.clip.xyz, i.wpos, N, albedo, orm.g, orm.b, wet, rtMask );
@@ -149,7 +180,7 @@ float4 PSMain( VS_OUT i ) : SV_TARGET
     }
     rgb *= 1.0f + step( 1.5f, i.focus );   // focus highlight
     float f = saturate( ( i.fogDist - FogNear ) / max( 1.0, FogFar - FogNear ) );
-    return float4( lerp( rgb, SrgbToLinear( FogColor ), f ), 1.0 );
+    return float4( lerp( rgb, SrgbToLinear( FogColor ) + FogProbeLight( i.wpos, CamPosWS, f ), f ), 1.0 );
 }
 
 // Same per-instance wind fields as VS_IN (see ApplyVobWind) — the depth prepass must sway identically to VSMain,
@@ -158,8 +189,24 @@ struct VS_DEPTH_IN  { float3 pos : POSITION; float2 uv : TEXCOORD0;
     row_major float3x4 iworld : INSTANCE_WORLD_MATRIX;
     float2 iwind : INSTANCE_WINDFLUENCE; };
 struct VS_DEPTH_OUT { float4 clip : SV_POSITION; float2 uv : TEXCOORD0; };
-VS_DEPTH_OUT VSDepth( VS_DEPTH_IN i )
+#ifdef VERTEX_PULL
+typedef VS_ENTRY_IN VS_DEPTH_ENTRY_IN;
+VS_DEPTH_IN FetchVobDepthVertex( VS_DEPTH_ENTRY_IN e )
 {
+    float3 pos; float2 uv;
+    LoadPosUv( VobVb(), VF_EX60, VobVertexIndex( e.vid ), pos, uv );
+    const VobInstance inst = LoadPulledVobInstance( e.iid );
+    VS_DEPTH_IN i;
+    i.pos = pos; i.uv = uv; i.iworld = inst.world; i.iwind = inst.wind;
+    return i;
+}
+#else
+typedef VS_DEPTH_IN VS_DEPTH_ENTRY_IN;
+VS_DEPTH_IN FetchVobDepthVertex( VS_DEPTH_ENTRY_IN e ) { return e; }
+#endif
+VS_DEPTH_OUT VSDepth( VS_DEPTH_ENTRY_IN e )
+{
+    const VS_DEPTH_IN i = FetchVobDepthVertex( e );
     VS_DEPTH_OUT o;
     float3 localPos = ApplyVobWind( i.pos, i.iwind, i.iworld, WindGlobalTime );
     float3 worldPos = mul( i.iworld, float4( localPos, 1.0 ) );
@@ -193,8 +240,9 @@ float3 ApplyAttachFatness( float3 pos, float3 nrm, float2 fatnessScaling )
     return ( pos + fatnessScaling.x * nrm ) * fatnessScaling.y;
 }
 
-VS_OUT VSMainAttach( VS_IN i )
+VS_OUT VSMainAttach( VS_ENTRY_IN e )
 {
+    const VS_IN i = FetchVobVertex( e );
     VS_OUT o;
     float3 localPos = ApplyAttachFatness( i.pos, i.nrm, i.iwind );
 
@@ -209,8 +257,9 @@ VS_OUT VSMainAttach( VS_IN i )
     return o;
 }
 
-VS_DEPTH_OUT VSDepthAttach( VS_IN i )
+VS_DEPTH_OUT VSDepthAttach( VS_ENTRY_IN e )
 {
+    const VS_IN i = FetchVobVertex( e );
     VS_DEPTH_OUT o;
     float3 localPos = ApplyAttachFatness( i.pos, i.nrm, i.iwind );
     float3 worldPos = mul( i.iworld, float4( localPos, 1.0 ) );
@@ -224,23 +273,34 @@ VS_DEPTH_OUT VSDepthAttach( VS_IN i )
 // (b6 MatDiffuseIndex) instead of the t0 descriptor table — ExecuteIndirect can set root constants but not
 // descriptor tables, so the whole instanced-VOB pass (each visual/material/mesh a command) collapses into a
 // single indirect submit. Only the instanced-VOB PSOs use these; node-attachment PSOs keep the t0 variants.
-float4 PSMainBindless( VS_OUT i ) : SV_TARGET
+// The forward pixel shaders' gradients: of the scrolled uv, as ShadeVob samples it.
+SurfGrad VobQuadGrad( VS_OUT i )
+{
+    return SurfGradFromQuad( i.uv + LoadMaterialFx( MatDiffuseIndex ).Scroll, i.wpos );
+}
+
+// The opaque instanced-VOB shading. i.uv comes in before the material scroll; g holds the screen gradients of the
+// scrolled uv and of i.wpos. No implicit derivatives in here: the visibility-buffer resolve calls it with analytic ones,
+// and defines SHADE_VOB_NO_CLIP: its pixels passed the prepass's alpha test already.
+float4 ShadeVob( VS_OUT i, SurfGrad g )
 {
     const MaterialFxEntry fx = LoadMaterialFx( MatDiffuseIndex );
     i.uv += fx.Scroll;
-    Texture2D difTex = GD_HEAP( DiffuseSlot( MatDiffuseIndex ) );
-    float4 t = difTex.Sample( smp, i.uv );
+    Texture2D difTex = GD_HEAP_MAT( DiffuseSlot( MatDiffuseIndex ) );
+    float4 t = difTex.SampleGrad( smp, i.uv, g.uvDx, g.uvDy );
+#ifndef SHADE_VOB_NO_CLIP
     clip( t.a - 0.5 );
+#endif
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
     if ( MatNormalIndex != 0xffffffff )
     {
-        Texture2D nrmTex = GD_HEAP( MatNormalIndex );
-        N = PerturbNormal( N, i.wpos, nrmTex, i.uv, smp );
+        Texture2D nrmTex = GD_HEAP_MAT( MatNormalIndex );
+        N = PerturbNormal( N, g, nrmTex, i.uv, smp );
     }
     N = BendFoliageNormal( N, BacklitClassOf( MatOrmIndex ), difTex, smp );
-    float3 orm = SampleOrm( MatOrmIndex, i.uv );
-    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, fx, smp ) );
+    float3 orm = SampleOrm( MatOrmIndex, i.uv, g );
+    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, g, fx, smp ) );
     albedo = DelightDiffuse( albedo );
     float vertLighting = i.col.g;
     uint2 rtMask = LoadRtShadowMask( i.clip.xy );
@@ -251,6 +311,7 @@ float4 PSMainBindless( VS_OUT i ) : SV_TARGET
     float ssao = SampleScreenSpaceAO( i.clip.xy );
     float3 rgb = ComputeSunLightingPBR( i.wpos, N, albedo, vertLighting, shadow, orm.g, orm.b, orm.r, ssao, WetBaseSpecularScale( wet ),
                                         BacklitClassOf( MatOrmIndex ) );
+    rgb += albedo * ( ( 1.0 - orm.b ) * orm.r * ssao ) * SampleScreenSpaceGI( i.clip.xyz );   // screen-space GI bounce
     rgb *= mad(wet.wetness, 0.8 - 1.0, 1.0);
     rgb = ApplyWetCoat( rgb, wet, i.wpos, shadow, vertLighting, orm.r, ssao );
     // Static VOB instances carry the static-light far field in their color's spare bytes
@@ -267,10 +328,17 @@ float4 PSMainBindless( VS_OUT i ) : SV_TARGET
         float3 ssrFresnel = PBR_FresnelSchlick( saturate( dot( N, V ) ), ssrF0 );
         rgb += ssrColor * ssrConfidence * ssrFresnel;
     }
-    rgb = ApplyEnvMap( rgb, N, V, fx, i.col.g, smp );
+    float3 rDx, rDy;
+    ReflectGrad( g, i.wpos, CamPosWS, N, rDx, rDy );
+    rgb = ApplyEnvMap( rgb, N, V, rDx, rDy, fx, i.col.g, smp );
     rgb *= 1.0f + step( 1.5f, i.focus );   // focus highlight
     float f = saturate( ( i.fogDist - FogNear ) / max( 1.0, FogFar - FogNear ) );
-    return float4( lerp( rgb, SrgbToLinear( FogColor ), f ), 1.0 );
+    return float4( lerp( rgb, SrgbToLinear( FogColor ) + FogProbeLight( i.wpos, CamPosWS, f ), f ), 1.0 );
+}
+
+float4 PSMainBindless( VS_OUT i ) : SV_TARGET
+{
+    return ShadeVob( i, VobQuadGrad( i ) );
 }
 
 // --- BLENDED instanced VOBs (cobwebs, hanging cloth, magic sheets) ---
@@ -293,23 +361,26 @@ float4 PSAlphaBlendBindless( VS_OUT i ) : SV_TARGET
 {
     const MaterialFxEntry fx = LoadMaterialFx( MatDiffuseIndex );
     i.uv += fx.Scroll;
+    const SurfGrad g = SurfGradFromQuad( i.uv, i.wpos );
     Texture2D difTex = GD_HEAP( DiffuseSlot( MatDiffuseIndex ) );
-    float4 t = difTex.Sample( smp, i.uv );
+    float4 t = difTex.SampleGrad( smp, i.uv, g.uvDx, g.uvDy );
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
     if ( MatNormalIndex != 0xffffffff )
     {
         Texture2D nrmTex = GD_HEAP( MatNormalIndex );
-        N = PerturbNormal( N, i.wpos, nrmTex, i.uv, smp );
+        N = PerturbNormal( N, g, nrmTex, i.uv, smp );
     }
-    float3 orm = SampleOrm( MatOrmIndex, i.uv );
-    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, fx, smp ) );
+    float3 orm = SampleOrm( MatOrmIndex, i.uv, g );
+    float3 albedo = SrgbToLinear( ApplyDetailTexture( t.rgb, i.uv, g, fx, smp ) );
     albedo = DelightDiffuse( albedo );
     float shadow = ComputeSunShadowTraced( i.wpos, geomN, i.col.g );
     float ssao = SampleScreenSpaceAO( i.clip.xy );
     float3 rgb = ComputeSunLightingPBR( i.wpos, N, albedo, i.col.g, shadow, orm.g, orm.b, orm.r, ssao );
     rgb += AccumTiledPointLights( i.clip.xyz, i.wpos, N, albedo, orm.g, orm.b );
-    rgb = ApplyEnvMap( rgb, N, normalize( CamPosWS - i.wpos ), fx, i.col.g, smp );
+    float3 rDx, rDy;
+    ReflectGrad( g, i.wpos, CamPosWS, N, rDx, rDy );
+    rgb = ApplyEnvMap( rgb, N, normalize( CamPosWS - i.wpos ), rDx, rDy, fx, i.col.g, smp );
     // ZenGin blend alpha = material color alpha x texture alpha; i.col is ground light, not an alpha.
     float a = t.a * MatAlpha;
     const uint frameIndex = ( TransparencyFrameAdd & 0x7FFFFFFFu ) - 1u;   // 0 wraps to 0xFFFFFFFF = none
@@ -350,6 +421,7 @@ struct VS_GBUF_IN
     row_major float3x4 iworld : INSTANCE_WORLD_MATRIX;
     row_major float3x4 iprev  : INSTANCE_PREV_WORLD_MATRIX;   // VobInstanceInfo::prevWorld (@64)
     float2   iwind     : INSTANCE_WINDFLUENCE;
+    uint     iid       : SV_InstanceID;
 };
 struct VS_GBUF_OUT
 {
@@ -358,17 +430,39 @@ struct VS_GBUF_OUT
     float3 wnrm     : TEXCOORD1;
     float4 currClip : TEXCOORD2;
     float4 prevClip : TEXCOORD3;
+    nointerpolation uint inst : TEXCOORD4;   // instance within the draw, for the visibility buffer
 };
 
-VS_GBUF_OUT VSDepthGBuf( VS_GBUF_IN i )
+#ifdef VERTEX_PULL
+typedef VS_ENTRY_IN VS_GBUF_ENTRY_IN;
+VS_GBUF_IN FetchVobGBufVertex( VS_GBUF_ENTRY_IN e )
 {
+    const FetchedVertex v = LoadFull( VobVb(), VF_EX60, VobVertexIndex( e.vid ) );
+    const VobInstance inst = LoadPulledVobInstance( e.iid );
+    VS_GBUF_IN i;
+    i.pos = v.pos; i.nrm = v.nrm; i.uv = v.uv;
+    i.iworld = inst.world; i.iprev = inst.prevWorld; i.iwind = inst.wind;
+    i.iid = e.iid;
+    return i;
+}
+#else
+typedef VS_GBUF_IN VS_GBUF_ENTRY_IN;
+VS_GBUF_IN FetchVobGBufVertex( VS_GBUF_ENTRY_IN e ) { return e; }
+#endif
+
+VS_GBUF_OUT VSDepthGBuf( VS_GBUF_ENTRY_IN e )
+{
+    const VS_GBUF_IN i = FetchVobGBufVertex( e );
     VS_GBUF_OUT o;
     float3 localPos = ApplyVobWind( i.pos, i.iwind, i.iworld, WindGlobalTime );
     float3 worldPos = mul( i.iworld, float4( localPos, 1.0 ) );
     worldPos += MaterialWaveOffset( worldPos, MatDiffuseIndex, false );
     o.clip = mul( float4( worldPos, 1.0 ), ViewProj );
     o.uv   = i.uv;
-    o.wnrm = mul( (float3x3)i.iworld, i.nrm );
+    o.wnrm = mul( (float3x3)i.iworld, ApplyVobWindNormal( i.pos, i.nrm, i.iwind, i.iworld, WindGlobalTime ) );
+#ifdef GBUF_NO_VELOCITY
+    o.currClip = 0.0; o.prevClip = 0.0;
+#else
     o.currClip = mul( float4( worldPos, 1.0 ), UnjitteredViewProj );
     // Re-evaluate the sway at last frame's wind phase (WindPrevGlobalTime) rather than reusing this frame's
     // swayed `localPos` — for a static instance (iprevworld == iworld) that reuse made the entire sway term
@@ -380,28 +474,36 @@ VS_GBUF_OUT VSDepthGBuf( VS_GBUF_IN i )
     float3 prevWorldPos = mul( i.iprev, float4( prevLocalPos, 1.0 ) );
     prevWorldPos += MaterialWaveOffset( prevWorldPos, MatDiffuseIndex, true );
     o.prevClip = mul( float4( prevWorldPos, 1.0 ), PrevViewProj );
+#endif
+    o.inst = i.iid;
     return o;
 }
 
-VS_GBUF_OUT VSDepthAttachGBuf( VS_GBUF_IN i )
+VS_GBUF_OUT VSDepthAttachGBuf( VS_GBUF_ENTRY_IN e )
 {
+    const VS_GBUF_IN i = FetchVobGBufVertex( e );
     VS_GBUF_OUT o;
     float3 localPos = ApplyAttachFatness( i.pos, i.nrm, i.iwind );
     float3 worldPos = mul( i.iworld, float4( localPos, 1.0 ) );
     o.clip = mul( float4( worldPos, 1.0 ), ViewProj );
     o.uv   = i.uv;
     o.wnrm = mul( (float3x3)i.iworld, i.nrm );
+#ifdef GBUF_NO_VELOCITY
+    o.currClip = 0.0; o.prevClip = 0.0;
+#else
     o.currClip = mul( float4( worldPos, 1.0 ), UnjitteredViewProj );
     // Attachments (weapons/heads/held items) ride the bone they hang off, so their prevWorld is a genuinely
     // different matrix each frame — this is what gives a swung sword real motion vectors.
     o.prevClip = mul( float4( mul( i.iprev, float4( localPos, 1.0 ) ), 1.0 ), PrevViewProj );
+#endif
+    o.inst = i.iid;
     return o;
 }
 
-GBUF_OUT PSDepthClipBindlessGBuf( VS_GBUF_OUT i )
+GBUF_OUT PSDepthClipBindlessGBuf( VS_GBUF_OUT i, uint prim : SV_PrimitiveID )
 {
     i.uv = TexAniUv( i.uv, MatDiffuseIndex );
     Texture2D difTex = GD_HEAP( DiffuseSlot( MatDiffuseIndex ) );
     clip( difTex.Sample( smp, i.uv ).a - 0.5 );
-    return MakeGBufOut( i.currClip, i.prevClip, i.wnrm );
+    return MakeGBufOut( i.currClip, i.prevClip, i.wnrm, VisPackInstanced( MatDrawKey, prim, i.inst ) );
 }

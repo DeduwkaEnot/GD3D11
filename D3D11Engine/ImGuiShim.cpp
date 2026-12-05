@@ -1,6 +1,9 @@
 #include "ImGuiShim.h"
+#include "OceanSpectrum.h"
 #include "StaticLightFarField.h"
 #include "GSky.h"
+#include "oCGame.h"
+#include "zCSkyController_Outdoor.h"
 #include "D3D11PipelineStateCache.h"
 #include "D3D12Engine/D3D12GraphicsEngine.h"
 #include "VulkanEngine/VulkanDevice.h"
@@ -110,12 +113,14 @@ namespace {
         Engine::GraphicsEngine->GetDisplayModeList( &modes );
         resolutions.clear();
 
-        // Don't offer a resolution bigger than the monitor's current desktop resolution. DXGI's mode list
-        // enumerates every mode the OUTPUT hardware supports, which can include entries above the current
-        // desktop resolution (e.g. the desktop is running scaled/non-native); picking one of those isn't
-        // useful here — the window/swapchain would end up larger than the visible desktop.
-        const int maxWidth = GetSystemMetrics( SM_CXSCREEN );
-        const int maxHeight = GetSystemMetrics( SM_CYSCREEN );
+        // Don't offer a resolution bigger than the current desktop resolution of the monitor the game window
+        // is on (not the primary one). DXGI's mode list enumerates every mode the OUTPUT hardware supports,
+        // which can include entries above the current desktop resolution (e.g. the desktop is running
+        // scaled/non-native); picking one of those isn't useful here — the window/swapchain would end up
+        // larger than the visible desktop.
+        const INT2 monitorSize = Engine::GraphicsEngine->GetOutputMonitorSize();
+        const int maxWidth = monitorSize.x;
+        const int maxHeight = monitorSize.y;
 
         for ( auto it = modes.rbegin(); it != modes.rend(); ++it ) {
             if ( maxWidth > 0 && maxHeight > 0 && ( (*it).Width > maxWidth || (*it).Height > maxHeight ) )
@@ -338,6 +343,8 @@ ImGuiShim::ImGuiShim() = default;
 void ImGuiShim::ToggleEditor() { m_EditorView->SetIsEnabled( !m_EditorView->GetIsEnabled() ); }
 bool ImGuiShim::GetIsEditorVisible() { return m_EditorView->GetIsEnabled(); }
 void ImGuiShim::OnVobRemovedFromWorld( zCVob* vob ) { m_EditorView->OnVobRemovedFromWorld( vob ); }
+void ImGuiShim::OnMaterialDeleted( zCMaterial* mat ) { if ( m_EditorView ) m_EditorView->OnMaterialDeleted( mat ); }
+void ImGuiShim::OnMeshInfoDestroyed( const MeshInfo* mesh ) { if ( m_EditorView ) m_EditorView->OnMeshInfoDestroyed( mesh ); }
 
 ImGuiShim::~ImGuiShim()
 {
@@ -357,6 +364,40 @@ ImGuiShim::~ImGuiShim()
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
     }
+}
+
+/** Slim, non-interactive progress readout in the top-right corner for the background shader compile and
+    pipeline build (D3D12/Vulkan). Stays hidden for the first moments, so a batch that is all cache hits never
+    flashes. Does not make the ImGui layer "active": no input is captured. */
+static void RenderShaderCompileProgress()
+{
+    const D3D12ShaderBackend::PrecompileStatus shaders = D3D12ShaderBackend::GetPrecompileStatus();
+    const D3D12ShaderBackend::PipelineBuildStatus pipelines = D3D12ShaderBackend::GetPipelineBuildStatus();
+    const bool showShaders = shaders.Active && shaders.Total > 0 && shaders.ElapsedMs >= 250;
+    const bool showPipelines = pipelines.Active && pipelines.ElapsedMs >= 250;
+    if ( !showShaders && !showPipelines ) return;
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float margin = 10.0f * ImGui::GetIO().FontGlobalScale;
+    ImGui::SetNextWindowPos( ImVec2( vp->Pos.x + vp->Size.x - margin, vp->Pos.y + margin ), ImGuiCond_Always, ImVec2( 1.0f, 0.0f ) );
+    ImGui::SetNextWindowBgAlpha( 0.5f );
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize
+        | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav
+        | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+    ImGui::PushStyleVar( ImGuiStyleVar_WindowPadding, ImVec2( margin * 0.6f, margin * 0.5f ) );
+    ImGui::PushStyleVar( ImGuiStyleVar_ItemSpacing, ImVec2( 0.0f, margin * 0.25f ) );
+    if ( ImGui::Begin( "##ShaderCompileProgress", nullptr, flags ) ) {
+        const float scale = ImGui::GetIO().FontGlobalScale;
+        const float width = 220.0f * scale;
+        auto row = [&]( const char* what, uint32_t done, uint32_t total ) {
+            ImGui::Text( "%s  %u / %u", what, done, total );
+            ImGui::ProgressBar( static_cast<float>( done ) / static_cast<float>( total ), ImVec2( width, 6.0f * scale ), "" );
+        };
+        if ( showShaders ) row( "Compiling shaders", shaders.Done, shaders.Total );
+        if ( showPipelines ) row( "Building pipelines", pipelines.Done, pipelines.Total );
+    }
+    ImGui::End();
+    ImGui::PopStyleVar( 2 );
 }
 
 void ImGuiShim::BuildFrameUI()
@@ -405,6 +446,7 @@ void ImGuiShim::BuildFrameUI()
     }
 
     RenderPointLightShadowDebugWindow();
+    RenderShaderCompileProgress();
 
     if ( memcmp( &oldSettings, &Engine::GAPI->GetRendererState().RendererSettings, sizeof( GothicRendererSettings ) ) != 0 ) {
         if ( oldSettings.GraphicsPreset == Engine::GAPI->GetRendererState().RendererSettings.GraphicsPreset ) {
@@ -925,15 +967,16 @@ void ImGuiShim::OnResize( INT2 newSize )
 // override is stored; picking one re-resolves the effective value against the live device.
 static void FeatureOverrideRow( const char* label, GothicRendererSettings& settings,
     GothicRendererSettings::E_FeatureOverride& value, const bool& effective, bool deviceSupports,
-    const char* toolTip ) {
+    const char* toolTip, ShaderCategory reloadShaders = ShaderCategory::None ) {
     static const ListItem<GothicRendererSettings::E_FeatureOverride> overrides[] = {
         { "Auto",      GothicRendererSettings::FEATURE_AUTO },
         { "Force Off", GothicRendererSettings::FEATURE_FORCE_OFF },
         { "Force On",  GothicRendererSettings::FEATURE_FORCE_ON },
     };
 
-    if ( ImComboBox( label, overrides, &value, [&settings] {
+    if ( ImComboBox( label, overrides, &value, [&settings, reloadShaders] {
         settings.ApplyDeviceCapabilities( Engine::GraphicsEngine->GetDeviceCapabilities() );
+        if ( reloadShaders != ShaderCategory::None ) Engine::GraphicsEngine->ReloadShaders( reloadShaders );
     } ) ) {
         ImGui::EndCombo();
     }
@@ -1199,6 +1242,30 @@ void ImGuiShim::RenderSettingsWindow()
                     shadersToReload |= ShaderCategory::Water;
                 }
             }
+#ifndef PUBLIC_RELEASE
+            ImGui::Checkbox( "Water tessellation (D3D12/Vulkan)", &settings.WaterTessellation );
+            ImGui::SetItemTooltip( "Tessellates water in the DX11 wave mode; the edge presplit needs a world reload." );
+            ImGui::SliderInt( "Water tess max factor", &settings.WaterTessellationMaxFactor, 4, 64 );
+            ImGui::Checkbox( "World tessellation (D3D12/Vulkan)", &settings.WorldTessellation );
+            ImGui::SetItemTooltip( "PN-smoothed main-view world mesh; needs Vertex Pulling." );
+            ImGui::SliderInt( "World tess max factor", &settings.WorldTessellationMaxFactor, 1, 16 );
+            ImGui::SliderFloat( "World tess range", &settings.WorldTessellationRange, 500.0f, 20000.0f, "%.0f" );
+            ImGui::SliderFloat( "World tess strength", &settings.WorldTessellationStrength, 0.0f, 1.0f );
+            ImGui::Checkbox( "Height map shading (D3D12/Vulkan)", &settings.HeightMapShading );
+            ImGui::SetItemTooltip( "Micro shadows, cavity AO and normals from <texture>_HEIGHT.DDS (R channel, 0.5 = rest)." );
+            ImGui::SliderFloat( "Height map depth (cm)", &settings.HeightMapDepth, 0.0f, 50.0f, "%.1f" );
+            ImGui::SetItemTooltip( "Peak-to-peak range; also the world tessellation displacement." );
+            ImGui::SliderInt( "Height map shadow steps", &settings.HeightMapShadowSteps, 0, 32 );
+            ImGui::SliderFloat( "Height map range", &settings.HeightMapRange, 2000.0f, 20000.0f, "%.0f" );
+            ImGui::SetItemTooltip( "How far height shading/POM reaches; full to 75%." );
+            ImGui::Checkbox( "Height map parallax (POM)", &settings.HeightMapPom );
+            ImGui::SetItemTooltip( "Parallax occlusion mapping beyond the tessellation range (everywhere when tessellation is off)." );
+            ImGui::BeginDisabled( !settings.HeightMapPom );
+            ImGui::SliderInt( "Height map POM steps", &settings.HeightMapPomSteps, 8, 64 );
+            ImGui::Checkbox( "Height map silhouettes", &settings.HeightMapSilhouettes );
+            ImGui::SetItemTooltip( "Curved edges cut out by the parallax ray; needs parallax." );
+            ImGui::EndDisabled();
+#endif // !PUBLIC_RELEASE
             {
                 const char* simLevels[] = { "Off", "Low", "Medium", "High" };   // E_WaterSimulation
                 int sim = settings.WaterSimulation;
@@ -1206,9 +1273,12 @@ void ImGuiShim::RenderSettingsWindow()
                     settings.WaterSimulation = (GothicRendererSettings::E_WaterSimulation)sim;
                 ImGui::SetItemTooltip( "FFT sea waves on MT_Ocean water; the quality tier reallocates the simulation." );
                 ImGui::SliderFloat( "Sea state", &settings.WaterSeaState, 0.0f, 3.0f );
+                ImGui::SetItemTooltip( "Minimum; rain raises it towards 2, a thunderstorm towards 3 (weather now: %.2f).",
+                    OceanFFT::GetSurface().WeatherSeaState() );
                 ImGui::SliderFloat( "Wave height", &settings.WaterWaveScale, 0.0f, 3.0f );
                 ImGui::SliderFloat( "Wave choppiness", &settings.WaterChoppiness, 0.0f, 2.0f );
                 ImGui::SliderFloat( "Wind direction", &settings.WaterWindAngle, -180.0f, 180.0f );
+                ImGui::Checkbox( "Wind drifts with the day", &settings.WaterWindDrift );
             }
             {
                 const char* ssrLevels[] = { "Disabled", "Low", "Medium", "High", "Ultra" };
@@ -1595,6 +1665,88 @@ void RenderAdvancedColumn1( GothicRendererSettings& settings, GothicAPI* gapi ) 
             ImGui::PopID();
         }
 
+        ImGui::SeparatorText( "Dynamic Weather" );
+        {
+            ImGui::PushID( "DynamicWeatherSettings" );
+            ImGui::Checkbox( "Dynamic Weather", &settings.DynamicWeather );
+            ImGui::BeginDisabled( !settings.DynamicWeather );
+            ImGui::SliderFloat( "Variety", &settings.WeatherVariety, 0.0f, 1.0f );
+            ImGui::SliderFloat( "Bias", &settings.WeatherBias, -1.0f, 1.0f );
+            ImGui::SetItemTooltip( "Shifts the overcast estimate: negative is clearer, positive gloomier." );
+            ImGui::EndDisabled();
+
+            if ( GSky* sky = Engine::GAPI->GetSky() ) {
+                const WeatherDebugInfo info = sky->GetWeatherDebug();
+                ImGui::Text( "Active: %s", info.Active ? "yes" : "no" );
+                ImGui::Text( "Day counter: %.3f", info.DayCounter );
+                ImGui::Text( "Calendar day k: %d", info.K );
+                ImGui::Text( "Seed target: %.3f", info.SeedTarget );
+                ImGui::Text( "Texture bias: %.3f", info.TextureBias );
+                ImGui::Text( "Rain ramp: %.3f", info.RainRamp );
+                ImGui::Text( "Overcast raw: %.3f", info.Raw );
+                ImGui::Text( "Overcast: %.3f", info.Overcast );
+
+                // UI-only override state, not persisted; pushed to GSky only when edited.
+                static bool s_OverrideOn = false;
+                static float s_OverrideValue = 0.5f;
+                const bool toggled = ImGui::Checkbox( "Override overcast", &s_OverrideOn );
+                ImGui::BeginDisabled( !s_OverrideOn );
+                const bool moved = ImGui::SliderFloat( "Overcast", &s_OverrideValue, 0.0f, 1.0f );
+                ImGui::EndDisabled();
+                if ( toggled || moved ) sky->SetWeatherOverride( s_OverrideOn ? s_OverrideValue : -1.0f );
+            }
+
+            if ( ImGui::Button( "Next day" ) ) {
+                oCGame* game = oCGame::GetGame();
+                zCSkyController_Outdoor* sc = ( game && game->_zCSession_world ) ? game->_zCSession_world->GetSkyControllerOutdoor() : nullptr;
+                if ( sc ) sc->SetDayCounter( sc->GetDayCounter() + 1.0f );
+            }
+            ImGui::SetItemTooltip( "Advances Gothic's day counter by one. No effect where the offset is unknown." );
+            ImGui::PopID();
+        }
+
+        ImGui::SeparatorText( "Time of Day Color (D3D12)##AdvancedTimeOfDay" );
+        {
+            ImGui::PushID( "TimeOfDayColor" );
+            ImGui::SliderFloat( "Strength", &settings.TimeOfDayColor, 0.0f, 2.0f, "%.2f" );
+            if ( GSky* sky = Engine::GAPI->GetSky() ) {
+                const TimeOfDayGrade& g = sky->GetTimeOfDayGrade();
+                ImGui::Text( "Active: %s  (effective %.2f)", g.Active ? "yes" : "no", g.Strength );
+                ImGui::Text( "Sun height: %.3f  Sun: %.0f K", g.SunHeight, g.Kelvin );
+                ImGui::Text( "Sun tint: %.2f %.2f %.2f  x%.2f", g.SunTint.x, g.SunTint.y, g.SunTint.z, g.SunIntensityScale );
+                ImGui::Text( "Haze: %.2f toward %.2f %.2f %.2f", g.FogWeight, g.FogChroma.x, g.FogChroma.y, g.FogChroma.z );
+                ImGui::Text( "Sun glow: %.2f %.2f %.2f", g.SunGlow.x, g.SunGlow.y, g.SunGlow.z );
+                ImGui::SliderFloat( "Sky coupling", &settings.SkyCoupling, 0.0f, 1.0f, "%.2f" );
+                ImGui::SliderFloat( "Sun extinction", &settings.SunExtinction, 0.5f, 8.0f, "%.2f" );
+                ImGui::SetItemTooltip( "Air-mass multiplier for the sun's light through the scattering sky (not saved).\n"
+                    "Higher = redder, dimmer low sun. 1 = the dome's own optical depth." );
+                ImGui::Text( "Sky coupling: %.2f  horizon luma %.3f", sky->GetSkyCoupling(), sky->GetSkyHorizonLuma() );
+                ImGui::Text( "Transmittance: %.2f %.2f %.2f  hue weight %.2f  dim x%.2f", g.SkyTransmittance.x, g.SkyTransmittance.y,
+                    g.SkyTransmittance.z, g.SkyHueWeight, g.SkyDim );
+                ImGui::Text( "Glaze: azimuth lift %.2f  gain x%.2f  floor %.2f from %.0f", g.GlazeLift, g.GlazeGain, g.GlazeFloor,
+                    g.GlazeFloorStart );
+
+                // Moddable day kinds (TimeOfDay.ini)
+                const auto& kinds = sky->GetDayKinds();
+                if ( kinds.empty() ) {
+                    ImGui::TextDisabled( "No TimeOfDay.ini day kinds for this world" );
+                } else {
+                    ImGui::Text( "Day kinds: %d from %s", static_cast<int>( kinds.size() ), sky->GetDayKindSource().c_str() );
+                    ImGui::Text( "Today: kind %d, window weight %.2f, strength %.2f, night %.2f", g.DayKind, g.CustomWeight,
+                        g.CustomStrength, g.NightTintWeight );
+                    if ( g.CustomWeight > 0.0f ) {
+                        ImGui::SameLine();
+                        ImGui::ColorButton( "##DayKindColor", ImVec4( g.CustomColor.x, g.CustomColor.y, g.CustomColor.z, 1.0f ), ImGuiColorEditFlags_NoTooltip, ImVec2( 14, 14 ) );
+                    }
+                    int forced = sky->GetDayKindOverride();
+                    if ( ImGui::InputInt( "Force day kind", &forced ) ) sky->SetDayKindOverride( forced < 0 ? -1 : forced );
+                    ImGui::SetItemTooltip( "-1 = drawn per in-game day. Not saved." );
+                }
+                if ( ImGui::Button( "Reload TimeOfDay.ini" ) ) gapi->ReloadTimeOfDayTints();
+            }
+            ImGui::PopID();
+        }
+
         ImGui::SeparatorText( "Depth of Field" );
         {
             ImGui::PushID( "DoFSettings" );
@@ -1718,9 +1870,28 @@ void ImGuiShim::RenderAdvancedColumn2( GothicRendererSettings& settings, GothicA
             "Takes effect after a restart: it also decides how the morph vertex buffers are created.\n"
             "Ignored on a backend with no fold pipeline (D3D11 today)." );
         ImGui::Checkbox( "GPU upload rings (ReBAR)", &settings.UseGpuUploadRings );
-        ImGui::SetItemTooltip( "D3D12/Vulkan: keep the light, skeletal and VOB/shadow instance rings in CPU-writable\n"
-            "VRAM (GPU_UPLOAD / ReBAR) so the GPU stops reading them over PCIe. Needs Resizable BAR on D3D12.\n"
+        ImGui::SetItemTooltip( "D3D12/Vulkan: keep the per-frame instance rings (VOB/shadow/particle/decal instances,\n"
+            "lights, skinning, cull records) in CPU-writable VRAM (GPU_UPLOAD / ReBAR) so the GPU stops reading\n"
+            "them over PCIe. Needs Resizable BAR on D3D12.\n"
             "Takes effect after a restart. See Log.txt for which heap the rings got." );
+        ImGui::Indent();
+        ImGui::Checkbox( "ReBAR: constant buffers", &settings.UseGpuUploadConstants );
+        ImGui::SetItemTooltip( "Same, for the per-frame root constant buffers (shadow, fog, sky, water, motion, lights).\n"
+            "Takes effect after a restart." );
+        ImGui::Checkbox( "ReBAR: UI/FX/line vertices", &settings.UseGpuUploadVertices );
+        ImGui::SetItemTooltip( "Same, for the per-frame UI, effect and line vertex streams.\n"
+            "Takes effect after a restart." );
+        ImGui::Checkbox( "ReBAR: indirect draw arguments", &settings.UseGpuUploadDrawArgs );
+        ImGui::SetItemTooltip( "D3D12 only: same, for the CPU-built ExecuteIndirect argument rings.\n"
+            "Ignored on Vulkan, which reads them back on the CPU for replayed draws. Takes effect after a restart." );
+        ImGui::Unindent();
+        ImGui::Checkbox( "Direct static buffer writes (iGPU)", &settings.UseUmaDirectBufferWrites );
+        ImGui::SetItemTooltip( "D3D12/Vulkan, integrated GPUs only: static mesh buffers are written in place in\n"
+            "CPU-visible GPU memory instead of through a staging buffer and a copy-queue upload.\n"
+            "Ignored on discrete GPUs. Takes effect after a restart. See Log.txt for whether it is active." );
+        ImGui::Checkbox( "Vertex pulling (world mesh)", &settings.VertexPulling );
+        ImGui::SetItemTooltip( "D3D12/Vulkan: read the world mesh vertices in the vertex shader instead of through the\n"
+            "input assembler, in every pass that draws it. Temporary A/B toggle; live, applies next frame." );
         // Both of these only describe the CPU deform, which the fold replaces outright.
         ImGui::BeginDisabled( MorphGpu::IsActive() );
         ImGui::Checkbox( "Reimplemented morph blend", &settings.UseReimplementedMorphBlend );
@@ -2086,6 +2257,33 @@ void ImGuiShim::RenderAdvancedColumn2( GothicRendererSettings& settings, GothicA
             "(D3D11's atmospheric scattering hardcodes the same idea). 0 disables the floor.\n"
             "Blue-weighted, so it reads as moonlight rather than grey underexposure." );
 
+        // Global illumination tuning; the on/off switches and quality presets live in the settings window
+        ImGui::SeparatorText( "Global Illumination (D3D12)##AdvancedGi" );
+        {
+            SSGISettings& ssgi = settings.SsgiSettings;
+            DDGISettings& ddgi = settings.DdgiSettings;
+            GILookSettings& look = settings.GiLook;
+            ImGui::DragFloat( "SsgiIntensity", &ssgi.Intensity, 0.02f, 0.0f, 8.0f, "%.2f", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "Screen-space GI: scales the bounced light. 1 is physical, which hardly\n"
+                "shows against Gothic's ambient; the default is 3." );
+            ImGui::DragFloat( "SsgiRadius", &ssgi.Radius, 0.1f, 0.5f, 30.0f, "%.1f m", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "Screen-space GI ray length. Longer rays find more bounce but cost more." );
+            ImGui::DragFloat( "DdgiIntensity", &ddgi.Intensity, 0.02f, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "Ray-traced GI: scales the probe lighting." );
+            ImGui::DragFloat( "DdgiProbeSpacing", &ddgi.Spacing, 0.1f, 1.0f, 10.0f, "%.1f m", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "Distance between DDGI probes. Wider spacing covers more of the world\n"
+                "in coarser detail. Changing it restarts the probes." );
+            ImGui::DragFloat( "GiContrast", &look.Contrast, 0.01f, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "How much darker than the game's flat ambient light the probes may make\n"
+                "a surface. Low keeps the original look, high gives deep shadows indoors." );
+            ImGui::DragFloat( "GiSaturation", &look.Saturation, 0.01f, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "Colour of the bounced light (SSGI and DDGI). Above 1, torches, spells and\n"
+                "coloured walls tint their surroundings more strongly." );
+            ImGui::DragFloat( "GiFogGlow", &look.FogGlow, 0.01f, 0.0f, 3.0f, "%.2f", ImGuiSliderFlags_ClampOnInput );
+            ImGui::SetItemTooltip( "DDGI only. Fog picks up the probes' local light, so haze glows around\n"
+                "torches and in a spell's colour. 0 leaves the fog as it was." );
+        }
+
         // Default material roughness — only the discrete values the backend built a 1x1 ORM texture for at
         // startup are reachable, so this is a slider over the step index that displays the roughness itself.
         ImGui::SeparatorText( "Default Material (D3D12)##AdvancedDefaultMaterial" );
@@ -2178,6 +2376,12 @@ void ImGuiShim::RenderAdvancedColumn2( GothicRendererSettings& settings, GothicA
                 ImGui::SetItemTooltip("Overlays the octahedral normal G-buffer written by the D3D12 depth prepass\n"
                                       "(the future XeGTAO input). Takes precedence over Display Velocity.\n"
                                       "D3D11 has no such buffer and ignores this.");
+                {
+                    static const char* visModes[] = { "Off", "By draw", "By triangle", "By kind" };
+                    ImGui::Combo("Display Visibility Buffer", &settings.DebugSettings.TAA.DisplayVisBuffer, visModes, IM_ARRAYSIZE(visModes));
+                    ImGui::SetItemTooltip("D3D12/Vulkan with the visibility buffer on: colours each pixel by the draw, triangle or\n"
+                                          "kind (world, VOB, NPC, attachment, grass) the depth prepass wrote there.");
+                }
                 ImGui::EndTabItem();
             }
 
@@ -2272,6 +2476,14 @@ void ImGuiShim::RenderAdvancedColumn2( GothicRendererSettings& settings, GothicA
                 ImGui::SetItemTooltip("Static VOBs live in a persistent GPU table: the main view culls them and builds their draw commands\non the GPU instead of walking the BSP leaves every frame. Implies GPU VOB culling");
                 ImGui::Checkbox("GPU world mesh", &settings.GpuWorld );
                 ImGui::SetItemTooltip("Cull the world mesh's 128-triangle clusters per view on the GPU, which also writes its draw commands.\nWater, portals and blended surfaces stay on the CPU");
+                ImGui::BeginDisabled( !settings.GpuWorld );
+                ImGui::Checkbox("World occlusion (two-phase Hi-Z)", &settings.GpuWorldOcclusion );
+                ImGui::SetItemTooltip("Draw last frame's visible world clusters first, then test the rest against their Hi-Z");
+                ImGui::Checkbox("World backface cones", &settings.GpuWorldConeCulling );
+                ImGui::SetItemTooltip("Skip world clusters whose triangles all face away from the camera");
+                ImGui::Checkbox("Shadow triangle culling", &settings.ShadowTriangleCulling );
+                ImGui::SetItemTooltip("The cascades draw only world triangles that can cover a shadow-map texel");
+                ImGui::EndDisabled();
 
                 ImGui::Checkbox("BSP Nodes", &settings.DebugSettings.Culling.CullBspSections );
                 ImGui::Checkbox("Vobs", &settings.DebugSettings.Culling.CullVobs );
@@ -2367,6 +2579,20 @@ void ImGuiShim::RenderAdvancedColumn2( GothicRendererSettings& settings, GothicA
                         "Render the shadow cascades in one layered pass instead of one draw per cascade." );
 
                     if ( Engine::IsModernBackend() ) {
+                        FeatureOverrideRow( "Integrated GPU Tuning", settings,
+                            settings.DebugSettings.FeatureSet.IntegratedGpuTuningOverride,
+                            settings.DebugSettings.FeatureSet.IntegratedGpuTuning,
+                            Engine::GraphicsEngine->GetDeviceCapabilities().IntegratedGpu,
+                            "D3D12/Vulkan: cheaper shader permutations for GPUs that share system memory (fewer\nsky-visibility and shadow taps, unused features and dry-weather wetness compiled out)\nand a compressed R11G11B10 scene colour (not with TAA). Auto is on for integrated GPUs.\nReloads shaders, once more the first time the scene gets wet; the scene colour format\napplies after a restart.",
+                            ShaderCategory::All );
+
+                        ImGui::Checkbox( "Visibility Buffer", &settings.VisibilityBuffer );
+                        ImGui::SetItemTooltip( "D3D12/Vulkan: the depth prepass also writes each pixel's draw and triangle. The editor\npicks objects with it, and normals and motion vectors come from it.\nRequires restart." );
+                        ImGui::BeginDisabled( !settings.VisibilityBuffer );
+                        ImGui::Checkbox( "Visibility Buffer Resolve", &settings.VisBufferResolve );
+                        ImGui::SetItemTooltip( "Shades the opaque world, VOBs and characters from the visibility buffer instead of\ndrawing them a second time. Alpha-tested and tessellated geometry stays on the forward path." );
+                        ImGui::EndDisabled();
+
                         FeatureOverrideRow( "Alias Transient Textures", settings,
                             settings.DebugSettings.FeatureSet.UseTransientAliasingOverride,
                             settings.DebugSettings.FeatureSet.UseTransientAliasing,

@@ -27,7 +27,7 @@ SHADER_DIR = os.path.join(ROOT, "D3D11Engine", "Shaders", "D3D12")
 # Keep in sync with AppendSpirvArguments + the release flags in D3D12ShaderBackend.cpp.
 SPIRV_ARGS = [
     "-spirv", "-fspv-target-env=vulkan1.3", "-fvk-use-dx-layout",
-    "-fspv-use-unknown-image-format", "-fvk-support-nonzero-base-instance",
+    "-fspv-use-unknown-image-format", "-fvk-support-nonzero-base-instance", "-fvk-support-nonzero-base-vertex",
     "-fvk-b-shift", "0", "0", "-fvk-t-shift", "16", "0",
     "-fvk-u-shift", "32", "0", "-fvk-s-shift", "48", "0",
     "-fvk-bind-resource-heap", "0", "1",
@@ -39,11 +39,14 @@ SPIRV_ARGS = [
 
 # D3D12ShaderBackend::AppendGlobalMacros adds these to every compile; cover each value once.
 GLOBAL_MACRO_SETS = [
-    [("NORMAL_MAP_RESTORE_Z", "0"), ("NORMAL_MAP_MODE", "1")],
-    [("NORMAL_MAP_RESTORE_Z", "1"), ("NORMAL_MAP_MODE", "2")],
+    [("NORMAL_MAP_RESTORE_Z", "0"), ("NORMAL_MAP_MODE", "1"), ("IGPU_TUNING", "0")],
+    [("NORMAL_MAP_RESTORE_Z", "1"), ("NORMAL_MAP_MODE", "2"), ("IGPU_TUNING", "1")],
+    # integrated-GPU tuning with the optional lit-shader features compiled out
+    [("NORMAL_MAP_RESTORE_Z", "1"), ("NORMAL_MAP_MODE", "1"), ("IGPU_TUNING", "1"), ("FEAT_RT_SHADOWS", "0"), ("FEAT_OPAQUE_SSR", "0"), ("FEAT_WETNESS", "0")],
 ]
 
-TARGET_ALIASES = {"Shadermodel_VS": "vs_6_6", "Shadermodel_PS": "ps_6_6", "Shadermodel_CS": "cs_6_6"}
+TARGET_ALIASES = {"Shadermodel_VS": "vs_6_6", "Shadermodel_PS": "ps_6_6", "Shadermodel_CS": "cs_6_6",
+                  "Shadermodel_HS": "hs_6_6", "Shadermodel_DS": "ds_6_6"}
 
 # Call name -> index of the defines argument.
 CALLS = {"CompileFromFile": 4, "makeComputePSO": 5}
@@ -117,14 +120,17 @@ def collect_entries():
                 target = TARGET_ALIASES.get(args[2], args[2].strip('"'))
                 if call == "makeComputePSO":
                     target = "cs_6_6"
-                defines = ()
-                if len(args) > defines_index and args[defines_index] not in ("nullptr", ""):
-                    name = args[defines_index]
-                    if name not in macros:
-                        unresolved.append(f"{os.path.basename(path)}: defines '{name}' for {args[0]} {args[1]}")
-                        continue
-                    defines = tuple(macros[name])
-                entries.add((args[0].strip('"'), args[1].strip('"'), target, defines))
+                expr = args[defines_index] if len(args) > defines_index else ""
+                # `cond ? a : b` (a PSO variant chosen at runtime): compile both branches.
+                tern = re.fullmatch(r"[^?]+\?\s*(\w+)\s*:\s*(\w+)", expr)
+                for name in (tern.groups() if tern else (expr,)):
+                    defines = ()
+                    if name not in ("nullptr", ""):
+                        if name not in macros:
+                            unresolved.append(f"{os.path.basename(path)}: defines '{name}' for {args[0]} {args[1]}")
+                            continue
+                        defines = tuple(macros[name])
+                    entries.add((args[0].strip('"'), args[1].strip('"'), target, defines))
     return sorted(entries), unresolved
 
 

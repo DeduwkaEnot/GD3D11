@@ -13,6 +13,7 @@
 #include "WorldConverter.h"
 #include "MeshOptimizeCache.h"
 #include "StaticLightFarField.h"
+#include "WorldTessOverrides.h"
 #include "HookedFunctions.h"
 #include "zCMaterial.h"
 #include "zCTexture.h"
@@ -27,6 +28,7 @@
 #include "zCParticleFX.h"
 #include "GSky.h"
 #include "GInventory.h"
+#include "LifetimeDebug.h"
 
 #define DIRECTINPUT_VERSION 0x0700
 #include <bit>
@@ -42,6 +44,7 @@
 #include "D3D7\MyDirect3DDevice7.h"
 #include "GVegetationBox.h"
 #include "oCNPC.h"
+#include "AutomationInput.h"
 #include "oCVisFX.h"
 #include "zCMeshSoftSkin.h"
 #include "zCVobLight.h"
@@ -113,7 +116,7 @@ void MaterialInfo::WriteToFile( const std::string_view name ) {
 void MaterialInfo::LoadFromFile( const std::string_view name ) {
     
     bool foundFile = false;
-    char ReadBuffer[sizeof( int ) + sizeof( MaterialInfo::Buffer )];
+    char ReadBuffer[sizeof( int ) + sizeof( MaterialInfo::Buffer )] = {};
     
     thread_local std::string filePath{};
     filePath.reserve( 255 );
@@ -146,7 +149,12 @@ void MaterialInfo::LoadFromFile( const std::string_view name ) {
     
     // Then the data
     ZeroMemory( &buffer, sizeof( MaterialInfo::Buffer ) );
-    memcpy( &buffer, ReadBuffer + sizeof( int ), sizeof( MaterialInfo::Buffer ) );
+    // v6 files stop before Roughness; copy only the legacy part of those.
+    memcpy( &buffer, ReadBuffer + sizeof( int ),
+        version >= 7 ? sizeof( MaterialInfo::Buffer ) : offsetof( MaterialInfo::Buffer, Roughness ) );
+    if ( version < 7 ) {
+        buffer.Roughness = -1.0f;
+    }
 
     if ( version < 2 ) {
         if ( buffer.DisplacementFactor == 0.0f ) {
@@ -236,6 +244,31 @@ namespace
         DirectX::BoundingBox Bounds = {};
         XMFLOAT3 Center = {};
     };
+
+    bool IsValidWorldBBox( const zTBBox3D& box ) {
+        return std::isfinite( box.Min.x ) && std::isfinite( box.Min.y ) && std::isfinite( box.Min.z )
+            && std::isfinite( box.Max.x ) && std::isfinite( box.Max.y ) && std::isfinite( box.Max.z )
+            && box.Min.x <= box.Max.x && box.Min.y <= box.Max.y && box.Min.z <= box.Max.z
+            && ( box.Max.x - box.Min.x ) < 1.0e7f
+            && ( box.Max.y - box.Min.y ) < 1.0e7f
+            && ( box.Max.z - box.Min.z ) < 1.0e7f;
+    }
+
+    /** Grows dst by src. The first valid box replaces dst; invalid or absurd boxes are skipped. */
+    void ExpandBBoxWith( zTBBox3D& dst, bool& hasBounds, const zTBBox3D& src ) {
+        if ( !IsValidWorldBBox( src ) ) return;
+        if ( !hasBounds ) {
+            dst = src;
+            hasBounds = true;
+            return;
+        }
+        dst.Min.x = std::min( dst.Min.x, src.Min.x );
+        dst.Min.y = std::min( dst.Min.y, src.Min.y );
+        dst.Min.z = std::min( dst.Min.z, src.Min.z );
+        dst.Max.x = std::max( dst.Max.x, src.Max.x );
+        dst.Max.y = std::max( dst.Max.y, src.Max.y );
+        dst.Max.z = std::max( dst.Max.z, src.Max.z );
+    }
 
     bool IsValidSectionBounds( const zTBBox3D& box ) {
         return box.Min.x <= box.Max.x
@@ -595,6 +628,127 @@ void GothicAPI::UpdateMTResourceManager() {
     }
 }
 
+void GothicAPI::WaitForVobReaders() {
+    // Only the game thread joins: a pool thread waiting for the cascade jobs could be waiting for itself.
+    if ( Engine::GraphicsEngine && GetCurrentThreadId() == MainThreadID )
+        Engine::GraphicsEngine->WaitForVobReaders();
+}
+
+void GothicAPI::RunLifetimeDebug() {
+    if ( !LoadedWorldInfo->MainWorld || State->BspLeafVobLists.empty() ) return;   // only in a loaded world
+
+    if ( LifetimeDebug::StressTextures() && FrameNumber % 30 == 0 ) {
+        if ( zCResourceManager* rsm = zCResourceManager::GetResourceManager() )
+            rsm->PurgeCaches( GothicMemoryLocations::zCClassDef::zCTexture );
+    }
+
+    if ( LifetimeDebug::StressReAdd() ) {
+        // What oCWorld::DisableVob/EnableVob do to us, on random vobs: every wrapper is freed and a new one is
+        // allocated (often at the same address), and every container has to forget the old one.
+        static uint32_t rng = 0x9E3779B9u;
+        auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        std::vector<zCVob*> picks;
+        auto pick = [&]( auto& map, int count ) {
+            if ( map.empty() ) return;
+            for ( int n = 0; n < count; ++n ) {
+                auto it = map.begin();
+                std::advance( it, next() % map.size() );
+                picks.push_back( it->first );
+            }
+        };
+        pick( State->VobMap, 3 );
+        pick( State->SkeletalVobMap, 2 );
+        std::ranges::sort( picks );
+        picks.erase( std::unique( picks.begin(), picks.end() ), picks.end() );
+        for ( zCVob* vob : picks ) {
+            if ( vob->GetHomeWorld() != LoadedWorldInfo->MainWorld ) continue;
+            OnRemovedVob( vob, LoadedWorldInfo->MainWorld, /*tearDownLight*/ false );
+            OnAddVob( vob, LoadedWorldInfo->MainWorld );
+        }
+        // Lights are re-created on their next collection, so dropping the info is the whole re-add.
+        if ( !State->VobLightMap.empty() ) {
+            auto it = State->VobLightMap.begin();
+            std::advance( it, next() % State->VobLightMap.size() );
+            OnRemovedVob( it->first, LoadedWorldInfo->MainWorld, /*tearDownLight*/ true );
+        }
+    }
+
+    if ( LifetimeDebug::CheckEnabled() ) ValidateLifetimes();
+}
+
+void GothicAPI::ValidateLifetimes() {
+    // Logs a few problems per frame at most, and names the frame, so the first one points at the cause.
+    int reported = 0;
+    auto report = [&]( std::string_view what, const void* p ) {
+        if ( reported++ < 8 )
+            Logging::Err( "LifetimeCheck frame {}: {} ({})", FrameNumber, what, p );
+    };
+    auto bad = []( const void* p ) { return !p || LifetimeDebug::IsPoisoned( p ); };
+
+    for ( auto& [vob, vi] : State->VobMap ) {
+        if ( bad( vi ) ) { report( "VobMap holds a freed VobInfo", vi ); continue; }
+        if ( vi->Vob != vob ) report( "VobMap entry names another vob", vi );
+        if ( vi->VisualInfo && LifetimeDebug::IsPoisoned( vi->VisualInfo ) ) report( "VobInfo draws a freed MeshVisualInfo", vi->VisualInfo );
+        if ( !State->RegisteredVobs.contains( vob ) ) report( "VobMap vob is not registered", vob );
+    }
+    for ( auto& [vob, svi] : State->SkeletalVobMap ) {
+        if ( bad( svi ) ) { report( "SkeletalVobMap holds a freed SkeletalVobInfo", svi ); continue; }
+        if ( svi->Vob != vob ) report( "SkeletalVobMap entry names another vob", svi );
+        if ( svi->VisualInfo && LifetimeDebug::IsPoisoned( svi->VisualInfo ) ) report( "SkeletalVobInfo draws a freed visual info", svi->VisualInfo );
+    }
+    for ( SkeletalVobInfo* svi : SkeletalMeshVobs )
+        if ( bad( svi ) ) report( "SkeletalMeshVobs holds a freed SkeletalVobInfo", svi );
+    for ( SkeletalVobInfo* svi : AnimatedSkeletalVobs )
+        if ( bad( svi ) ) report( "AnimatedSkeletalVobs holds a freed SkeletalVobInfo", svi );
+    for ( VobInfo* vi : DynamicallyAddedVobs )
+        if ( bad( vi ) ) report( "DynamicallyAddedVobs holds a freed VobInfo", vi );
+    for ( auto& [visual, list] : State->VobsByVisual )
+        for ( BaseVobInfo* info : list )
+            if ( bad( info ) ) report( "VobsByVisual holds a freed vob info", info );
+    for ( auto& [light, li] : State->VobLightMap ) {
+        if ( bad( li ) ) { report( "VobLightMap holds a freed VobLightInfo", li ); continue; }
+        if ( li->Vob != light ) report( "VobLightMap entry names another light", li );
+    }
+    for ( auto& [key, mvi] : State->StaticMeshVisuals )
+        if ( bad( mvi ) ) report( "StaticMeshVisuals holds a freed MeshVisualInfo", mvi );
+    for ( auto& [key, smvi] : State->SkeletalMeshVisuals )
+        if ( smvi && LifetimeDebug::IsPoisoned( smvi ) ) report( "SkeletalMeshVisuals holds a freed info", smvi );
+
+    auto checkEffects = [&]( const std::vector<zCVob*>& list, std::string_view name ) {
+        std::unordered_set<zCVob*> seen;
+        for ( zCVob* vob : list ) {
+            if ( !seen.insert( vob ).second ) report( std::string( name ) + " holds a vob twice", vob );
+            if ( !State->RegisteredVobs.contains( vob ) ) report( std::string( name ) + " holds an unregistered (possibly freed) vob", vob );
+        }
+    };
+    checkEffects( ParticleEffectVobs, "ParticleEffectVobs" );
+    checkEffects( DecalVobs, "DecalVobs" );
+
+    for ( auto& [base, info] : State->BspLeafVobLists ) {
+        for ( const LeafVobEntry& e : info.Vobs ) if ( bad( e.Info ) ) report( "BSP leaf Vobs holds a freed VobInfo", e.Info );
+        for ( const LeafVobEntry& e : info.IndoorVobs ) if ( bad( e.Info ) ) report( "BSP leaf IndoorVobs holds a freed VobInfo", e.Info );
+        for ( const LeafVobEntry& e : info.SmallVobs ) if ( bad( e.Info ) ) report( "BSP leaf SmallVobs holds a freed VobInfo", e.Info );
+        for ( SkeletalVobInfo* m : info.Mobs ) if ( bad( m ) ) report( "BSP leaf Mobs holds a freed SkeletalVobInfo", m );
+
+        // The engine's own leaf list: a NULL slot is exactly what the multiplayer crash dumps show
+        // zCBspBase::CollectVobsInBBox3D tripping over. Reported here the frame it first appears.
+        if ( base && base->IsLeaf() ) {
+            const zCArray<zCVob*>& leafVobs = static_cast<zCBspLeaf*>(base)->LeafVobList;
+            for ( int i = 0; i < leafVobs.NumInArray; ++i ) {
+                if ( !leafVobs.Array[i] ) {
+                    report( "engine BSP leaf vob list has a NULL entry", base );
+                    break;
+                }
+            }
+        }
+    }
+
+    if ( reported > 0 && LifetimeDebug::FailFast() ) {
+        Logging::Flush();
+        __debugbreak();   // -GFAILFAST: let the crash handler write a dump of this state
+    }
+}
+
 /** Called to update the texture quality */
 void GothicAPI::UpdateTextureMaxSize() {
     if ( zCResourceManager* rsm = zCResourceManager::GetResourceManager() ) {
@@ -609,6 +763,7 @@ void GothicAPI::UpdateTextureMaxSize() {
 void GothicAPI::OnWorldUpdate() {
     ZoneScopedN( "GothicAPI::OnWorldUpdate" );
     ++FrameNumber;
+    AutomationInput::Tick();
 #if BUILD_SPACER
     zCBspBase* rootBsp = oCGame::GetGame()->_zCSession_world->GetBspTree()->GetRootNode();
     BspInfo* root = &State->BspLeafVobLists[rootBsp];
@@ -633,6 +788,9 @@ void GothicAPI::OnWorldUpdate() {
     WorldConverter::PruneFinishedNodeVisuals();
     s_AsyncVisualExtractor->FlushReleases();
 
+    // Debug-only provocation and validation (LifetimeDebug.h). Here because nothing of ours is mid-iteration.
+    RunLifetimeDebug();
+
     if ( GetStaticLightFarField().NeedsRebake() ) BakeStaticLightFarField();
 
     RendererState.RendererInfo.Reset();
@@ -642,6 +800,27 @@ void GothicAPI::OnWorldUpdate() {
     // The CPU twin of the simulated sea (swimming, floating plants) and the clock the GPU simulation follows
     {
         const auto& rs = RendererState.RendererSettings;
+        // The wind wanders up to ~55 degrees around WaterWindAngle over the game days; eased, so day wraps and sleeping don't snap it
+        float driftTarget = 0.0f;
+        float weatherSeaTarget = 0.0f;
+        zCWorld* gameWorld = oCGame::GetGame() ? oCGame::GetGame()->_zCSession_world : nullptr;
+        if ( zCSkyController_Outdoor* sky = gameWorld ? gameWorld->GetSkyControllerOutdoor() : nullptr ) {
+            if ( rs.WaterWindDrift ) {
+                const float days = sky->GetDayCounter() + sky->GetMasterTime();
+                driftTarget = 0.6f * std::sin( 6.2831853f * days * 0.9f + 1.3f ) + 0.35f * std::sin( 6.2831853f * days * 0.37f + 4.1f );
+            }
+            // Rain roughens the sea towards 2, a thunderstorm towards 3; snow leaves it alone
+            if ( sky->GetWeatherType() == zTWEATHER_RAIN ) {
+                const float rain = std::clamp( sky->GetRainFXWeight() / 0.85f, 0.0f, 1.0f );
+                weatherSeaTarget = rain * ( sky->GetRenderLighting() ? 3.0f : 2.0f );
+            }
+        }
+        OceanFFT::Surface& sea = OceanFFT::GetSurface();
+        const float frameSec = std::min( GetFrameTimeSec(), 0.1f );
+        const float ease = 1.0f - std::exp( -frameSec / 10.0f );
+        sea.SetWindDrift( sea.WindDrift() + ( driftTarget - sea.WindDrift() ) * ease );
+        const float seaEase = 1.0f - std::exp( -frameSec / 40.0f );   // the sea builds up and settles over about a minute
+        sea.SetWeatherSeaState( sea.WeatherSeaState() + ( weatherSeaTarget - sea.WeatherSeaState() ) * seaEase );
         OceanFFT::GetSurface().Refresh( FeatureLevel10Compatibility ? 0 : static_cast<int>( rs.WaterSimulation ), rs.WaterSeaState, rs.WaterWindAngle,
             rs.WaterWaveScale, rs.WaterChoppiness, Engine::IsModernBackend() ? 2 : 1 );
     }
@@ -654,9 +833,10 @@ void GothicAPI::OnWorldUpdate() {
 #else
         const int waveMode = GothicRendererSettings::WATER_WAVES_OFF;
 #endif
+        const bool waterTessellated = RendererState.RendererSettings.WaterTessellation && Engine::IsModernBackend();
         const float totalTime = GetTotalTime();
         for ( VobInfo* vi : State->FloatingVobs ) {
-            UpdateWaterBob( *vi->WaterBob, totalTime, waveMode );
+            UpdateWaterBob( *vi->WaterBob, totalTime, waveMode, waterTessellated );
         }
     }
 
@@ -717,6 +897,9 @@ void GothicAPI::OnWorldUpdate() {
                 skyController->SetTimeStartRain( timeStartRain );
                 skyController->SetTimeStopRain( timeStopRain );
                 skyController->SetRenderLighting( renderLightning );
+
+                // RenderSkyPre's dice also advances the day, which picks the sky texture variant.
+                skyController->SetDayCounter( skyController->GetDayCounter() + 1.0f );
             }
 
             // RenderSkyPre is skipped for the scattering dome; without this masterState (sky IBL colours) freezes.
@@ -932,6 +1115,12 @@ void GothicAPI::OnSetWindow( HWND hWnd ) {
 
     OriginalGothicWndProc = GetWindowLongPtrA( hWnd, GWL_WNDPROC );
     SetWindowLongPtrA( hWnd, GWL_WNDPROC, reinterpret_cast<LONG>(GothicWndProc) );
+
+    if ( AutomationInput::IsActive() ) {
+        // The window is never activated during automation (AutomationInput::InstallEarly), so tell Gothic its
+        // app is active once; it then runs as if it had the foreground.
+        CallWindowProc( reinterpret_cast<WNDPROC>(OriginalGothicWndProc), hWnd, WM_ACTIVATEAPP, TRUE, 0 );
+    }
 }
 
 /** Returns the GraphicsState */
@@ -974,6 +1163,7 @@ State->WorldSections.clear();
 
     SAFE_DELETE( WrappedWorldMesh );
     GetStaticLightFarField().Reset();
+    GetWorldTessOverrides().Reset();
 
     // Clear inventory too?
 }
@@ -1000,6 +1190,9 @@ void GothicAPI::ResetVobs() {
 
     // complete what ever is currently working, and clear everything else.
     Engine::WorkerThreadPool->clearAndFlush();
+
+    // Previews borrow SkeletalMeshVisuals entries, which are all deleted below.
+    Inventory->Reset();
     
     // Delete light vobs, those depend on world sections and load stuff in the background.
     // by deleting them first we block the thread until the destructor finished
@@ -1037,6 +1230,7 @@ void GothicAPI::ResetVobs() {
     State->FloatingVobs.clear();   // likewise
     DecalVobs.clear();
     State->VobsByVisual.clear();
+    State->VobsByVisualKey.clear();
     State->SkeletalVobMap.clear();
 
     // Delete static mesh visuals
@@ -1055,11 +1249,6 @@ void GothicAPI::ResetVobs() {
     State->SkeletalMeshVisuals.clear();
     State->SkeletalMeshNpcs.clear();
 
-    // Only the held references are left to hand back — clearAndFlush() above waited for every background
-    // extraction and the infos they wrote into are gone. Safe inline rather than deferred: the maps are
-    // empty, so the OnVisualDeleted a release may trigger finds nothing to tear down.
-    s_AsyncVisualExtractor->CancelAll();
-
     // Delete static mesh vobs
     for ( auto const& it : State->VobMap ) {
         delete it.second;
@@ -1075,8 +1264,21 @@ void GothicAPI::ResetVobs() {
     NpcSkeletalVobs.clear();
 
     // Every skeletal vob is gone, so this should find nothing left to own. Drops (and logs) whatever
-    // is still there rather than carrying converted meshes into the next world.
+    // is still there rather than carrying converted meshes into the next world. Before CancelAll: the
+    // MeshVisualInfos it deletes queue their morph-mesh references.
     s_SharedVisualRegistry->Clear();
+
+    // Only the held references are left to hand back — clearAndFlush() above waited for every background
+    // extraction and the infos they wrote into are gone. Last, after VobMap and the skeletal vobs: a release
+    // can run a visual's destructor, whose OnVisualDeleted re-entry must find every container already empty
+    // (it walks VobMap's VobInfo->VisualInfo, which would be freed MeshVisualInfos otherwise).
+    // ~MeshVisualInfo queued its morph-mesh references above; this hands them back too.
+    s_AsyncVisualExtractor->CancelAll();
+
+    // Dead effect vobs still waiting for removal: the world is disposing them anyway, only our references go.
+    for ( zCVob* vob : PendingVobRemovals ) zCObject_Release( vob );
+    PendingVobRemovals.clear();
+
 }
 
 /** Called when the game loaded a new level */
@@ -1202,6 +1404,8 @@ void GothicAPI::OnWorldLoaded() {
         GetSky()->SetSkyTexture( ESkyTexture::ST_NewWorld ); // Make newworld default
         RendererState.RendererSettings.SetupNewWorldSpecificValues();
     }
+
+    ReloadTimeOfDayTints();
 
     // first load the global defaults, then the world specific ones
     LoadRendererWorldSettings( RendererState.RendererSettings, MENU_SETTINGS_FILE );
@@ -1562,6 +1766,7 @@ void GothicAPI::DrawWorldMeshNaive() {
 
     State->FrameParticleInfo.clear();
     State->FrameParticles.clear();
+    State->FrameEffectLights.clear();
     State->FrameMeshInstances.clear();
 
     {
@@ -1795,10 +2000,13 @@ void GothicAPI::CalcFlashMeshes() {
         }
 
         if ( flash->RenderFlash( polyStrips ) ) {
+            // OnRemovedVob nulls the value once the vob leaves the world or dies, so this is never stale.
             zCVob* connectedVob = it->second;
             it = State->FlashVisuals.erase( it );
             if ( connectedVob ) {
-                connectedVob->GetHomeWorld()->RemoveVob( connectedVob );
+                // Not here: removing the vob runs its destructor, whose zCFlash hook erases from the map
+                // this loop walks, and the strips collected so far may belong to it.
+                QueueVobRemoval( connectedVob );
             }
             continue;
         }
@@ -1913,7 +2121,9 @@ void GothicAPI::GetVisibleParticleEffectsList( std::vector<zCVob*>& pfxList ) {
 
         const XMVECTOR vVfxRangeSq = XMVectorReplicate( RendererState.RendererSettings.VisualFXDrawRadius * RendererState.RendererSettings.VisualFXDrawRadius );
 
-        for ( auto const& it : ParticleEffectVobs ) {
+        // By index: UpdateParticleFX can spawn a dependent emitter, whose OnAddVob appends to this vector.
+        for ( size_t pfxIdx = 0; pfxIdx < ParticleEffectVobs.size(); ++pfxIdx ) {
+            zCVob* const it = ParticleEffectVobs[pfxIdx];
             if ( XMVector3Greater( XMVector3LengthSq( it->GetPositionWorldXM() - camPos ), vVfxRangeSq ) ) {
                 // too far? It's ok for particles to not update and restart.
                 continue;
@@ -1987,6 +2197,10 @@ void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
 void GothicAPI::OnMaterialDeleted( zCMaterial* mat ) {
     State->LoadedMaterials.erase( mat );
     MaterialFx::OnMaterialDeleted( mat );
+    // Holders of the MaterialInfo erased below: the editor's selection and the backends' last-bound cache,
+    // which IsSame() dereferences (and a new info at the same address would wrongly skip its upload).
+    if ( Engine::ImGuiHandle ) Engine::ImGuiHandle->OnMaterialDeleted( mat );
+    if ( Engine::GraphicsEngine ) Engine::GraphicsEngine->OnMaterialInfoDeleted();
     {
         std::unique_lock lock( State->MaterialInfosMutex );
         State->MaterialInfos.erase( mat );
@@ -2067,6 +2281,8 @@ void GothicAPI::OnVobMoved( zCVob* vob ) {
 
 /** Called when a visual got removed */
 void GothicAPI::OnVisualDeleted( zCVisual* visual ) {
+    // Deletes visual infos the cascade cull jobs may be reading through VobInfo::VisualInfo.
+    WaitForVobReaders();
     // Gothic frees this visual once we return - make sure no background node-attachment extraction
     // (WorldConverter::ExtractNodeVisualAsync) is still reading from it.
     WorldConverter::WaitForPendingNodeVisuals( visual );
@@ -2096,20 +2312,19 @@ void GothicAPI::OnVisualDeleted( zCVisual* visual ) {
         State->PolyStripVisuals.erase( reinterpret_cast<zCPolyStrip*>(visual) );
     }
 
+    std::vector<zCVob*> orphanedVobs;
+
     // Check every extension
     for (auto& ext : extv) {
         // Delete according to the type
         if ( ext == ".3DS" ) {
             // Clear the visual from all vobs (TODO: This may be slow!)
             for ( auto it = State->VobMap.begin(); it != State->VobMap.end();) {
-                if ( !it->second->VisualInfo ) { // This happens sometimes, so get rid of it
-                    delete it->second;
-                    it = State->VobMap.erase( it );
-                    continue;
-                }
-
-                if ( it->second->VisualInfo->Visual == static_cast<zCProgMeshProto*>(visual) ) {
+                // Its vob is drawn with nothing now: unlink it (below) rather than keep a VobInfo whose VisualInfo
+                // every list walker would have to check.
+                if ( it->second && it->second->VisualInfo && it->second->VisualInfo->Visual == static_cast<zCProgMeshProto*>(visual) ) {
                     it->second->VisualInfo = nullptr;
+                    orphanedVobs.push_back( it->first );
                 }
                 ++it;
             }
@@ -2124,14 +2339,11 @@ void GothicAPI::OnVisualDeleted( zCVisual* visual ) {
             if ( vit != State->StaticMeshVisuals.end() ) {
                 // Clear the visual from all vobs (TODO: This may be slow!)
                 for ( auto it = State->VobMap.begin(); it != State->VobMap.end();) {
-                    if ( !it->second->VisualInfo ) { // This happens sometimes, so get rid of it
-                        delete it->second;
-                        it = State->VobMap.erase( it );
-                        continue;
-                    }
-
-                    if ( it->second->VisualInfo->Visual == pm ) {
+                    // Its vob is drawn with nothing now: unlink it (below) rather than keep a VobInfo whose VisualInfo
+                    // every list walker would have to check.
+                    if ( it->second && it->second->VisualInfo && it->second->VisualInfo->Visual == pm ) {
                         it->second->VisualInfo = nullptr;
+                        orphanedVobs.push_back( it->first );
                     }
                     ++it;
                 }
@@ -2140,65 +2352,31 @@ void GothicAPI::OnVisualDeleted( zCVisual* visual ) {
                 State->StaticMeshVisuals.erase( pm );
             }
 
+            // ~zCModel has already run (we hang off ~zCVisual), so nothing may be read from the model any more:
+            // not its prototypes' reference counts, not its soft-skin list for the name, not its home vob, which
+            // our own extraction reference can make it outlive. Entries are matched by the model they were
+            // extracted from instead.
             zCModel* zmodel = static_cast<zCModel*>(visual);
-            if ( zmodel->GetMainPrototypeReferences() <= 1 ) { // Check if it is the last reference in prototype so that we can delete this visual
-                auto visName = zmodel->GetVisualName();
-                std::string str( visName.data(), visName.size() );
-                if ( str.empty() ) { // Happens when the model has no skeletal-mesh
-                    str.append( zmodel->GetModelName() );
-                }
-
-                auto it = State->SkeletalMeshVisuals.find( str );
-                // Only tear the entry down if it belongs to *this* model: an extraction reference can hold a
-                // model's destructor past a reload that re-bound this name to a newer one. A null Visual
-                // means the extraction never completed, so the entry is nobody else's.
-                if ( it != State->SkeletalMeshVisuals.end() && (!it->second->Visual || it->second->Visual == zmodel) ) {
-                    // Find vobs using this visual
-                    for ( SkeletalVobInfo* vobInfo : SkeletalMeshVobs ) {
-                        if ( vobInfo->VisualInfo == it->second ) {
-                            vobInfo->VisualInfo = nullptr;
-                        }
-                    }
-
-                    // Make sure no background extraction is still writing into the info we delete.
-                    s_AsyncVisualExtractor->WaitForSkeletal( it->second );
-
-                    delete State->SkeletalMeshVisuals[str];
-                    State->SkeletalMeshVisuals.erase( str );
-                }
-            }
-
-            zCVob* homeVob = zmodel->GetHomeVob();
-            if ( homeVob && homeVob->GetVobType() == zVOB_TYPE_NSC ) {
-                oCNPC* npc = static_cast<oCNPC*>(homeVob);
-                auto it = State->SkeletalMeshNpcs.find( npc );
-                // Same identity check as above; the armor change is exactly what it is for, since the
-                // NPC's entry may already have been rebuilt from its new zCModel by the time this
-                // (deferred) destructor gets to run.
-                if ( it != State->SkeletalMeshNpcs.end() && (!it->second->Visual || it->second->Visual == zmodel) ) {
-                    // Find vobs using this visual
-                    for ( SkeletalVobInfo* vobInfo : SkeletalMeshVobs ) {
-                        if ( vobInfo->VisualInfo == it->second ) {
-                            vobInfo->VisualInfo = nullptr;
-                        }
-                    }
-
-                    // Make sure no background extraction is still writing into the info we delete.
-                    s_AsyncVisualExtractor->WaitForSkeletal( it->second );
-
-                    delete State->SkeletalMeshNpcs[npc];
-                    State->SkeletalMeshNpcs.erase( npc );
-                }
-            }
+            DropSkeletalVisualInfosOf( zmodel );
             break;
         }
     }
 
-    // Clear
-    auto& list = State->VobsByVisual[visual];
+    // Clear. Moved out of the map first: OnRemovedVob erases from these lists (and from the map), which
+    // would invalidate both the vector being walked and a reference into the map.
+    std::vector<BaseVobInfo*> list;
+    if ( auto vit = State->VobsByVisual.find( visual ); vit != State->VobsByVisual.end() ) {
+        list = std::move( vit->second );
+        State->VobsByVisual.erase( vit );
+    }
     if ( _canClearVobsByVisual ) {
-        for ( auto const& it : list ) {
-            OnRemovedVob( it->Vob, LoadedWorldInfo->MainWorld );
+        // By vob address: OnRemovedVob deletes the infos, so none may be read after the first call.
+        std::vector<zCVob*> vobs;
+        vobs.reserve( list.size() );
+        for ( BaseVobInfo* info : list ) vobs.push_back( info->Vob );
+        list.clear();
+        for ( zCVob* vob : vobs ) {
+            OnRemovedVob( vob, LoadedWorldInfo->MainWorld );
         }
     } else {
         // TODO: #8 - Figure out why exactly we don't get notified that a VOB is re-added after being removed.
@@ -2212,16 +2390,92 @@ void GothicAPI::OnVisualDeleted( zCVisual* visual ) {
             }
         }*/
     }
-    if ( list.size() > 0 ) {
 #ifndef PUBLIC_RELEASE
-        if ( RendererState.RendererSettings.EnableDebugLog )
-            Logging::Inf( "{} had {} vobs", className, list.size() );
+    if ( list.size() > 0 && RendererState.RendererSettings.EnableDebugLog )
+        Logging::Inf( "{} had {} vobs", className, list.size() );
 #endif
 
-        State->VobsByVisual[visual].clear();
-        State->VobsByVisual.erase( visual );
+    // Vobs whose VobInfo drew this visual. The old code freed such a VobInfo on the next visual deletion but left it
+    // in its section, its BSP leaves and the lights' caster caches, which then walked into freed memory. The vob
+    // itself may be gone already (that is often why its visual is), so only its address is used. The clear above
+    // may have removed some of them already.
+    for ( zCVob* vob : orphanedVobs ) {
+        auto vmit = State->VobMap.find( vob );
+        if ( vmit == State->VobMap.end() ) continue;
+        const VobInfo* vi = vmit->second;
+        // Filed under the vob's own visual, which for a morph mesh is not the deleted one.
+        for ( auto& [key, vobs] : State->VobsByVisual ) std::erase( vobs, vi );
+        State->VobsByVisualKey.erase( vob );
+        State->RegisteredVobs.erase( vob );
+        Engine::GraphicsEngine->OnVobRemovedFromWorld( vob );
+        UnlinkVob( vob );
     }
 }
+
+void GothicAPI::DropSkeletalVisualInfo( SkeletalMeshVisualInfo* info ) {
+    // Find vobs using this visual
+    for ( SkeletalVobInfo* vobInfo : SkeletalMeshVobs ) {
+        if ( vobInfo->VisualInfo == info ) {
+            vobInfo->VisualInfo = nullptr;
+        }
+    }
+    Inventory->OnSkeletalVisualInfoDeleted( info );
+
+    // Make sure no background extraction is still writing into the info we delete.
+    s_AsyncVisualExtractor->WaitForSkeletal( info );
+    delete info;
+}
+
+void GothicAPI::DropSkeletalVisualInfosOf( zCModel* zmodel ) {
+    // Shared by visual name. Only the entry extracted from *this* model is affected: an extraction reference can
+    // hold a model's destructor past a reload that re-bound the name to a newer one. While other live vobs still
+    // draw it, the meshes stay and the entry is re-bound to one of their models, so the identity checks
+    // (OnSetVisual) never compare against a freed - and possibly recycled - address.
+    for ( auto it = State->SkeletalMeshVisuals.begin(); it != State->SkeletalMeshVisuals.end(); ) {
+        SkeletalMeshVisualInfo* info = it->second;
+        if ( !info || info->Visual != zmodel ) { ++it; continue; }
+
+        zCVisual* rebind = nullptr;
+        for ( SkeletalVobInfo* vobInfo : SkeletalMeshVobs ) {
+            // Registered vobs are alive (their destructor unregisters them), so their visual can be read.
+            if ( vobInfo->VisualInfo == info && vobInfo->Vob && vobInfo->Vob->GetVisual() != static_cast<zCVisual*>(zmodel) ) {
+                rebind = vobInfo->Vob->GetVisual();
+                break;
+            }
+        }
+        if ( rebind || Inventory->UsesSkeletalVisualInfo( info ) ) {
+            // Still drawn. Inventory previews hold their own model alive; leave the pointer null then, which
+            // reads as "not bound to any model" and only costs a re-check.
+            info->Visual = rebind;
+            ++it;
+            continue;
+        }
+        DropSkeletalVisualInfo( info );
+        it = State->SkeletalMeshVisuals.erase( it );
+    }
+
+    // Per-NPC entries (armor changes re-extract into the NPC's own entry). Same identity rule: the entry may
+    // already have been rebuilt from the NPC's new model by the time this (deferred) destructor runs.
+    for ( auto it = State->SkeletalMeshNpcs.begin(); it != State->SkeletalMeshNpcs.end(); ) {
+        SkeletalMeshVisualInfo* info = it->second;
+        if ( !info || info->Visual != zmodel ) { ++it; continue; }
+        DropSkeletalVisualInfo( info );
+        it = State->SkeletalMeshNpcs.erase( it );
+    }
+}
+
+void GothicAPI::OnVobDestroyed( zCVob* vob ) {
+    // SkeletalMeshNpcs is keyed by the NPC. Its model can outlive it (our extraction reference), so its entry
+    // must go with the NPC, or the next NPC allocated at this address inherits it.
+    if ( auto it = State->SkeletalMeshNpcs.find( static_cast<oCNPC*>(vob) ); it != State->SkeletalMeshNpcs.end() ) {
+        SkeletalMeshVisualInfo* info = it->second;
+        State->SkeletalMeshNpcs.erase( it );
+        if ( info ) DropSkeletalVisualInfo( info );
+    }
+    // Last chance for anything still keyed by this address.
+    State->VobsByVisualKey.erase( vob );
+}
+
 /** Draws a MeshInfo */
 void GothicAPI::DrawMeshInfo( zCMaterial* mat, MeshInfo* msh ) {
     // Check for material and bind the texture if it exists
@@ -2292,17 +2546,30 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world, bool tearDownLight ) {
     // item once per slot per frame at world position (0,0,0), and the notification invalidates the cached static
     // shadow cube of every point light reaching that position, forcing a re-render every frame the container is
     // open. A null world means we can't tell, so keep the old behavior there.
-    if ( !world || world == LoadedWorldInfo->MainWorld )
-        Engine::GraphicsEngine->OnVobRemovedFromWorld( vob );
-
+    //
+    // Light first, and only unlinked here, not deleted: whatever the notifications below do (and however they
+    // fail), the map must never keep a VobLightInfo whose zCVobLight is about to be freed.
     // Before the RegisteredVobs early-out: a zCVobLight has no visual, so OnAddVob never registers it.
+    VobLightInfo* dyingLight = nullptr;
     if ( tearDownLight ) {
         if ( auto lit = State->VobLightMap.find( static_cast<zCVobLight*>(vob) ); lit != State->VobLightMap.end() ) {
-            VobLightInfo* li = lit->second;
+            dyingLight = lit->second;
             State->VobLightMap.erase( lit );
             ++LightMirrorEpoch;   // BspInfo::Lights mirrors may still hold li
-            delete li;
         }
+    }
+
+    // A light's slot, frame-list and editor references go whatever the world: the info is deleted below
+    // regardless, so gating its cleanup on the world would leave them pointing at freed memory.
+    if ( !world || world == LoadedWorldInfo->MainWorld || dyingLight )
+        Engine::GraphicsEngine->OnVobRemovedFromWorld( vob );
+    delete dyingLight;
+
+    // A flash whose vob is gone must not remove it later (CalcFlashMeshes): the pointer would be freed, or
+    // name an unrelated vob at the same address. Only on real removal - a disabled vob comes back.
+    if ( tearDownLight ) {
+        for ( auto& flash : State->FlashVisuals )
+            if ( flash.second == vob ) flash.second = nullptr;
     }
 
     auto it = State->RegisteredVobs.find( vob );
@@ -2322,29 +2589,76 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world, bool tearDownLight ) {
         }
     }
 
-    // Erase the vob from visual-vob map
-    auto& vec = State->VobsByVisual[vob->GetVisual()];
-    for ( size_t i = 0; i < vec.size(); ++i ) {
-        if ( vec[i]->Vob == vob ) {
-            // Overwrite the deleted item with the last item, then shrink by 1
-            vec[i] = vec.back();
-            vec.pop_back();
-            break; // Can (should!) only be in here once
-        }
-    }
+    // Erase the vob from visual-vob map, under the visual it was filed with (see EraseFromVobsByVisual).
+    EraseFromVobsByVisual( vob );
 
     // TODO: This is sometimes NULL
     if ( world ) {
         // Check if this was in some inventory
-        if ( Inventory->OnRemovedVob( vob, world ) )
+        if ( Inventory->OnRemovedVob( vob, world ) ) {
+            UnlinkEffectVob( vob );   // an effect riding an inventory item still sits in our effect lists
             return; // Don't search in the other lists since it wont be in it anyways
+        }
 
-        if ( world != LoadedWorldInfo->MainWorld )
+        if ( world != LoadedWorldInfo->MainWorld ) {
+            // OnAddVob files effect and decal vobs for any world, so they have to come out for any world, or
+            // the lists keep a pointer the vob destructor no longer clears (RegisteredVobs is gone by then).
+            UnlinkEffectVob( vob );
             return; // *should* be already deleted from the inventory here. But watch out for dem leaks, dragons be here!
+        }
     }
 
-    VobInfo* vi = State->VobMap[vob];
-    SkeletalVobInfo* svi = State->SkeletalVobMap[vob];
+    UnlinkVob( vob );
+}
+
+void GothicAPI::FileVobByVisual( zCVob* vob, BaseVobInfo* info ) {
+    zCVisual* visual = vob->GetVisual();
+    State->VobsByVisual[visual].push_back( info );
+    State->VobsByVisualKey[vob] = visual;
+}
+
+void GothicAPI::EraseFromVobsByVisual( zCVob* vob ) {
+    // Under the visual it was filed with: after SetVisual or a derived destructor, GetVisual() no longer names
+    // it, and a missed entry is a dangling VobInfo* in the list.
+    auto kit = State->VobsByVisualKey.find( vob );
+    if ( kit == State->VobsByVisualKey.end() ) return;
+    zCVisual* visual = kit->second;
+    State->VobsByVisualKey.erase( kit );
+
+    if ( auto vit = State->VobsByVisual.find( visual ); vit != State->VobsByVisual.end() ) {
+        auto& vec = vit->second;
+        for ( size_t i = 0; i < vec.size(); ++i ) {
+            if ( vec[i]->Vob == vob ) {
+                // Overwrite the deleted item with the last item, then shrink by 1
+                vec[i] = vec.back();
+                vec.pop_back();
+                break; // Can (should!) only be in here once
+            }
+        }
+        if ( vec.empty() ) State->VobsByVisual.erase( vit );
+    }
+}
+
+void GothicAPI::UnlinkEffectVob( zCVob* vob ) {
+    if ( auto pit = std::ranges::find( ParticleEffectVobs, vob ); pit != ParticleEffectVobs.end() ) {
+        DestroyParticleEffect( *pit );
+        *pit = ParticleEffectVobs.back();
+        ParticleEffectVobs.pop_back();
+    }
+    if ( auto dit = std::ranges::find( DecalVobs, vob ); dit != DecalVobs.end() ) {
+        *dit = DecalVobs.back();
+        DecalVobs.pop_back();
+    }
+}
+
+void GothicAPI::UnlinkVob( zCVob* vob ) {
+    // Threaded shadow culling may be walking the lists this erases from and the infos it deletes.
+    WaitForVobReaders();
+    // find, not operator[]: that would leave a null entry behind for every vob it never knew.
+    auto vmit = State->VobMap.find( vob );
+    auto smit = State->SkeletalVobMap.find( vob );
+    VobInfo* vi = vmit != State->VobMap.end() ? vmit->second : nullptr;
+    SkeletalVobInfo* svi = smit != State->SkeletalVobMap.end() ? smit->second : nullptr;
 
     // Tell all dynamic lights that we removed a vob they could have cached. This is about other
     // lights' shadow-caster caches referencing vi/svi, not about `vob` itself being a light, so it
@@ -2357,18 +2671,8 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world, bool tearDownLight ) {
             vlit.second->LightShadowBuffers->OnVobRemovedFromWorld( svi );
     }
 
-    // Erase it from the particle-effect list
-    auto pit = std::ranges::find(ParticleEffectVobs, vob );
-    if ( pit != ParticleEffectVobs.end() ) {
-        DestroyParticleEffect( *pit );
-        *pit = ParticleEffectVobs.back();
-        ParticleEffectVobs.pop_back();
-    }
-    auto dit = std::ranges::find(DecalVobs, vob );
-    if ( dit != DecalVobs.end() ) {
-        *dit = DecalVobs.back();
-        DecalVobs.pop_back();
-    }
+    // Erase it from the particle-effect and decal lists
+    UnlinkEffectVob( vob );
 
     // Remove from BSP-Cache
     std::vector<BspInfo*>* nodes = nullptr;
@@ -2409,39 +2713,18 @@ void GothicAPI::OnRemovedVob( zCVob* vob, zCWorld* world, bool tearDownLight ) {
             State->FloatingVobs.pop_back();
         }
     }
-    // Erase it from the skeletal vob-list
-    for ( size_t i = 0; i< SkeletalMeshVobs.size(); ++i ) {
-        if ( SkeletalMeshVobs[i]->Vob == vob ) {
-            SkeletalMeshVobs[i] = SkeletalMeshVobs.back();
-            SkeletalMeshVobs.pop_back();
-            break;
-        }
-    }
+    // Erase it from the skeletal vob-list. Erase every match: a duplicate entry left behind would dangle once the vob dies.
+    std::erase_if( SkeletalMeshVobs, [vob]( const auto* i ) { return i->Vob == vob; } );
 
-    for ( size_t i = 0; i< AnimatedSkeletalVobs.size(); ++i ) {
-        if ( AnimatedSkeletalVobs[i]->Vob == vob ) {
-            AnimatedSkeletalVobs[i] = AnimatedSkeletalVobs.back();
-            AnimatedSkeletalVobs.pop_back();
-            break;
-        }
-    }
+    // Erase every match: a duplicate entry left behind would dangle once the vob dies.
+    std::erase_if( AnimatedSkeletalVobs, [vob]( const auto* i ) { return i->Vob == vob; } );
     if ( svi ) std::erase( NpcSkeletalVobs, svi );
 
-    for ( size_t i = 0; i< DynamicallyAddedVobs.size(); ++i ) {
-        if ( DynamicallyAddedVobs[i]->Vob == vob ) {
-            DynamicallyAddedVobs[i] = DynamicallyAddedVobs.back();
-            DynamicallyAddedVobs.pop_back();
-            break;
-        }
-    }
+    // Erase every match: a duplicate entry left behind would dangle once the vob dies.
+    std::erase_if( DynamicallyAddedVobs, [vob]( const auto* i ) { return i->Vob == vob; } );
 
-    for ( size_t i = 0; i< DynamicMeshVobs.size(); ++i ) {
-        if ( DynamicMeshVobs[i]->Vob == vob ) {
-            DynamicMeshVobs[i] = DynamicMeshVobs.back();
-            DynamicMeshVobs.pop_back();
-            break;
-        }
-    }
+    // Erase every match: a duplicate entry left behind would dangle once the vob dies.
+    std::erase_if( DynamicMeshVobs, [vob]( const auto* i ) { return i->Vob == vob; } );
 
     // Erase it from vob-map
     auto vit = State->VobMap.find( vob );
@@ -2524,6 +2807,8 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
         // Already got that
         return;
     }
+    // Appends to DynamicallyAddedVobs and the leaf lists the cascade cull jobs may be walking.
+    WaitForVobReaders();
     State->RegisteredVobs.insert( vob );
 
     zCClassDef* classDef = reinterpret_cast<zCObject*>(vob->GetVisual())->_GetClassDef();
@@ -2577,7 +2862,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
                     DynamicallyAddedVobs.push_back( vi );
                 }
                 // Add to map
-                State->VobsByVisual[vob->GetVisual()].push_back( vi );
+                FileVobByVisual( vob, vi );
 
                 // Non-static (StaticVob==false) registry for the D3D12 point-shadow dynamic overlay; see GetDynamicMeshVobs().
                 if ( !vob->GetFlags().StaticVob ) DynamicMeshVobs.push_back( vi );
@@ -2592,7 +2877,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
                 Inventory->OnAddVob( vi, world );
 
                 // Add to map
-                State->VobsByVisual[vob->GetVisual()].push_back( vi );
+                FileVobByVisual( vob, vi );
             }
 
             break;
@@ -2609,7 +2894,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
                 vi->VisualInfo = GetOrCreateFlattenedModelVisual( vob->GetVisual() );
 
                 // Add to map
-                State->VobsByVisual[vob->GetVisual()].push_back( vi );
+                FileVobByVisual( vob, vi );
 
                 // Must be inventory
                 Inventory->OnAddVob( vi, world );
@@ -2620,7 +2905,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
             // already built for it instead of dropping its (asynchronously extracted) attachments.
             if ( isInventory ) {
                 if ( SkeletalVobInfo* known = Inventory->FindSkeletal( vob, world ) ) {
-                    State->VobsByVisual[vob->GetVisual()].push_back( known );
+                    FileVobByVisual( vob, known );
                     XMStoreFloat4x4( &known->WorldMatrix, vob->GetWorldMatrixXM() );
                     break;
                 }
@@ -2634,7 +2919,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
                 LoadzCModelData( static_cast<zCModel*>(vob->GetVisual()) );
 
             // Add to map
-            State->VobsByVisual[vob->GetVisual()].push_back( vi );
+            FileVobByVisual( vob, vi );
 
             // Save worldmatrix to see if this vob changed positions later
             XMStoreFloat4x4( &vi->WorldMatrix, vob->GetWorldMatrixXM() );
@@ -3470,6 +3755,21 @@ void GothicAPI::DrawParticleFX( zCVob* source, zCParticleFX* fx, ParticleFrameDa
 
         std::vector<ParticleInstanceInfo>& part = State->FrameParticles[texture];
 
+        // A glowing spell effect gives off light in its particles' colour: spells such as Fear carry no light
+        // of their own. Additive emitters of an oCVisualFX only, and none riding an item (a torch has a light).
+        bool effectLight = false;
+#ifndef BUILD_SPACER
+        if ( RendererState.RendererSettings.GiLook.EffectLights && fx->GetEmitter()->GetVisAlphaFunc() == zRND_ALPHA_FUNC_ADD ) {
+            if ( oCVisualFX* visFx = source ? source->As<oCVisualFX>() : nullptr ) {
+                const zCVob* origin = visFx->GetOrigin();
+                effectLight = !origin || !origin->As<oCItem>();
+            }
+        }
+#endif
+        XMVECTOR elColor = XMVectorZero(), elPos = XMVectorZero();
+        XMVECTOR elMin = XMVectorReplicate( FLT_MAX ), elMax = XMVectorReplicate( -FLT_MAX );
+        float elWeight = 0.0f;
+
         // Check for kill
         zTParticle* kill = nullptr;
         zTParticle* p = nullptr;
@@ -3537,6 +3837,17 @@ void GothicAPI::DrawParticleFX( zCVob* source, zCParticleFX* fx, ParticleFrameDa
             ii.color = color;
             ii.velocity = p->Vel;
 
+            if ( effectLight ) {
+                // Weighted by how much glow the particle adds: opacity * area in square metres
+                const float w = color.w * std::max( p->Size.x * p->Size.y, 1.0f ) * 1e-4f;
+                const XMVECTOR pos = XMLoadFloat3( reinterpret_cast<const XMFLOAT3*>( &p->PositionWS ) );
+                elColor = XMVectorAdd( elColor, XMVectorScale( XMVectorSet( color.x, color.y, color.z, 0.0f ), w ) );
+                elPos = XMVectorAdd( elPos, XMVectorScale( pos, w ) );
+                elMin = XMVectorMin( elMin, pos );
+                elMax = XMVectorMax( elMax, pos );
+                elWeight += w;
+            }
+
             if ( fx->GetEmitter()->GetVisAlignment() == 2 ) {
                 if ( zCVob* connectedVob = fx->GetConnectedVob() ) {
                     XMFLOAT4X4* worldMatrix = connectedVob->GetWorldMatrixPtr();
@@ -3547,6 +3858,20 @@ void GothicAPI::DrawParticleFX( zCVob* source, zCParticleFX* fx, ParticleFrameDa
 
             fx->UpdateParticle( p );
         }
+
+        // The effect's glow as one light at its centre: its mean colour, brighter the more it covers
+        if ( elWeight > 0.005f ) {
+            const XMVECTOR hue = XMVectorScale( elColor, 1.0f / elWeight );
+            const float peak = std::max( { XMVectorGetX( hue ), XMVectorGetY( hue ), XMVectorGetZ( hue ) } );
+            if ( peak > 0.02f ) {
+                EffectLightInfo& el = State->FrameEffectLights.emplace_back();
+                XMStoreFloat3( &el.Position, XMVectorScale( elPos, 1.0f / elWeight ) );
+                const float strength = std::min( 1.5f, 0.4f * std::sqrt( elWeight ) );
+                XMStoreFloat3( &el.Color, XMVectorScale( hue, strength / peak ) );
+                const float halfDiag = 0.5f * XMVectorGetX( XMVector3Length( XMVectorSubtract( elMax, elMin ) ) );
+                el.Radius = std::clamp( halfDiag + 400.0f, 400.0f, 1500.0f );
+            }
+        }
     }
 
     // Create new particles?
@@ -3554,8 +3879,9 @@ void GothicAPI::DrawParticleFX( zCVob* source, zCParticleFX* fx, ParticleFrameDa
 
     if ( fx->GetVisualDied() ) {
         if ( zCVob* connectedVob = fx->GetConnectedVob() ) {
-            // delete FX, it will be invalid after this call!
-            connectedVob->GetHomeWorld()->RemoveVob( connectedVob );
+            // Deferred to the end of the frame: removing it destroys the vob's subtree, and later entries of
+            // the caller's effect list (child effects of an oCVisualFX) would be freed under it.
+            QueueVobRemoval( connectedVob );
         }
     } else {
         zCParticleFX::GetStaticPFXList()->TouchPfx( fx );
@@ -4014,15 +4340,29 @@ GInventory* GothicAPI::GetInventory() {
     return Inventory.get();
 }
 
+namespace {
+    /** The session world's outdoor sky controller, or nullptr when there is no game/world yet or the
+        world has none (indoor levels, loading screens). */
+    zCSkyController_Outdoor* GetSessionOutdoorSky() {
+        oCGame* game = oCGame::GetGame();
+        zCWorld* world = game ? game->_zCSession_world : nullptr;
+        return world ? world->GetSkyControllerOutdoor() : nullptr;
+    }
+}
+
 /** Returns the far Z */
 float GothicAPI::GetFarZ() {
-    zCSkyController_Outdoor* sc = oCGame::GetGame()->_zCSession_world->GetSkyControllerOutdoor();
-    return sc->GetFarZ();
+    if ( zCSkyController_Outdoor* sc = GetSessionOutdoorSky() )
+        return sc->GetFarZ();
+
+    // No outdoor sky: callers divide by this (fog density), so never hand out 0.
+    const float farPlane = RendererState.RendererInfo.FarPlane;
+    return farPlane > 0.0f ? farPlane : 15000.0f;
 }
 
 /** Returns the fog-color */
 XMVECTOR GothicAPI::GetFogColor() {
-    zCSkyController_Outdoor* sc = oCGame::GetGame()->_zCSession_world->GetSkyControllerOutdoor();
+    zCSkyController_Outdoor* sc = GetSessionOutdoorSky();
 
     XMVECTOR FogColorMod = XMLoadFloat3( &RendererState.RendererSettings.FogColorMod );
 
@@ -4087,7 +4427,7 @@ bool GothicAPI::IsInSavingLoadingState() {
 
 /** Returns true if the game is overwriting the fog color with a fog-zone */
 float GothicAPI::GetFogOverride() {
-    zCSkyController_Outdoor* sc = oCGame::GetGame()->_zCSession_world->GetSkyControllerOutdoor();
+    zCSkyController_Outdoor* sc = GetSessionOutdoorSky();
 
     // Catch invalid controller
     if ( !sc )
@@ -4122,7 +4462,14 @@ void GothicAPI::SendMessageToGameWindow( UINT msg, WPARAM wParam, LPARAM lParam 
 
 /** Message-Callback for the main window */
 LRESULT GothicAPI::OnWindowMessage( HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam ) {
+    if ( AutomationInput::IsActive() ) {
+        long result;
+        if ( AutomationInput::FilterWindowMessage( msg, result ) ) return result;
+    }
     switch ( msg ) {
+    case AutomationInput::WM_AUTOMATION:
+        AutomationInput::Tick( true );
+        return 0;
     case WM_KEYDOWN:
         Engine::GraphicsEngine->OnKeyDown( wParam );
         switch ( wParam ) {
@@ -4177,7 +4524,8 @@ LRESULT GothicAPI::OnWindowMessage( HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             break;
 
         case VK_NUMPAD1:
-            if ( !Engine::ImGuiHandle->GetIsActive() && !GMPModeActive && Engine::GAPI->GetRendererState().RendererSettings.AllowNumpadKeys )
+            if ( !Engine::ImGuiHandle->GetIsActive() && !GMPModeActive && Engine::GAPI->GetRendererState().RendererSettings.AllowNumpadKeys
+                && GetLoadedWorldInfo() && GetLoadedWorldInfo()->BspTree )   // no world in the main menu
                 SpawnVegetationBoxAt( GetCameraPosition() );
             break;
         }
@@ -5118,6 +5466,7 @@ void GothicAPI::CollectStaticCastersInSphere( const XMFLOAT3& center, float radi
 
 /** Moves the given vob from a BSP-Node to the dynamic vob list */
 void GothicAPI::MoveVobFromBspToDynamic( SkeletalVobInfo* vob ) {
+    WaitForVobReaders();   // the cascade cull jobs walk these leaf lists
     auto& parentBspNodes = vob->ParentBSPNodes;
     for ( auto const& node : parentBspNodes ) {
         // Remove from possible lists
@@ -5140,6 +5489,7 @@ void GothicAPI::MoveVobFromBspToDynamic( SkeletalVobInfo* vob ) {
 
 /** Moves the given vob from a BSP-Node to the dynamic vob list */
 void GothicAPI::MoveVobFromBspToDynamic( VobInfo* vob ) {
+    WaitForVobReaders();   // the cascade cull jobs walk these leaf lists
     // Remove from all nodes
     for ( size_t i = 0; i < vob->ParentBSPNodes.size(); i++ ) {
         BspInfo* node = vob->ParentBSPNodes[i];
@@ -5411,6 +5761,29 @@ void GothicAPI::BuildBspVobMapCacheHelper( zCBspBase* base ) {
 
         bvi.NumStaticLights = leaf->LightVobList.NumInArray;
         bvi.LightsEpoch = LightMirrorEpoch;
+
+        // Leaf box grown by its static contents, see BspInfo::ExpandedBBox.
+        zTBBox3D expanded = base->BBox3D;
+        bool hasBounds = false;
+        ExpandBBoxWith( expanded, hasBounds, base->BBox3D );
+        for ( const auto* list : { &bvi.IndoorVobs, &bvi.SmallVobs, &bvi.Vobs } ) {
+            for ( const LeafVobEntry& e : *list ) {
+                if ( e.Info && e.Info->Vob ) ExpandBBoxWith( expanded, hasBounds, e.Info->Vob->GetBBox() );
+            }
+        }
+        for ( const SkeletalVobInfo* m : bvi.Mobs ) {
+            if ( m && m->Vob ) ExpandBBoxWith( expanded, hasBounds, m->Vob->GetBBox() );
+        }
+        for ( const VobLightInfo* li : bvi.Lights ) {
+            if ( !li || !li->Vob || !li->Vob->GetLightInfoFlags().isStatic ) continue;
+            const float range = li->Vob->GetLightRange();
+            if ( !std::isfinite( range ) || range <= 0.0f ) continue;
+            const XMFLOAT3 pos = li->Vob->GetPositionWorld();
+            const zTBBox3D lightBox{ { pos.x - range, pos.y - range, pos.z - range },
+                                     { pos.x + range, pos.y + range, pos.z + range } };
+            ExpandBBoxWith( expanded, hasBounds, lightBox );
+        }
+        bvi.ExpandedBBox = hasBounds ? expanded : base->BBox3D;
     } else {
         zCBspNode* node = static_cast<zCBspNode*>(base);
 
@@ -5422,6 +5795,15 @@ void GothicAPI::BuildBspVobMapCacheHelper( zCBspBase* base ) {
         // Save front and back to this
         bvi.Front = &State->BspLeafVobLists[node->Front];
         bvi.Back = &State->BspLeafVobLists[node->Back];
+
+        // Union of both children's expanded boxes, so CollectVisibleVobsHelper never rejects a subtree
+        // whose contents reach into the frustum.
+        zTBBox3D expanded = base->BBox3D;
+        bool hasBounds = false;
+        ExpandBBoxWith( expanded, hasBounds, base->BBox3D );
+        if ( node->Front && bvi.Front->OriginalNode ) ExpandBBoxWith( expanded, hasBounds, bvi.Front->ExpandedBBox );
+        if ( node->Back && bvi.Back->OriginalNode ) ExpandBBoxWith( expanded, hasBounds, bvi.Back->ExpandedBBox );
+        bvi.ExpandedBBox = hasBounds ? expanded : base->BBox3D;
     }
 }
 
@@ -5439,7 +5821,7 @@ void BspLeafLinearCache::Build( BspInfo* root ) {
             continue;
 
         if ( base->OriginalNode->IsLeaf() ) {
-            const zTBBox3D& bb = base->OriginalNode->BBox3D;
+            const zTBBox3D& bb = base->ExpandedBBox;
             MinX.push_back( bb.Min.x );
             MinY.push_back( bb.Min.y );
             MinZ.push_back( bb.Min.z );
@@ -5739,6 +6121,17 @@ XMFLOAT3 GothicAPI::GetEffectOrigin( const XMFLOAT3& fallback ) {
     return r;
 }
 
+void GothicAPI::ReloadTimeOfDayTints() {
+    if ( !LoadedWorldInfo || !GetSky() ) return;
+    // A mod's own ZENResources folder wins over the shared file next to UserSettings.ini
+    const std::string gameName = GetGameName();
+    std::vector<std::string> paths;
+    if ( gameName != "Original" ) paths.push_back( "system\\GD3D11\\ZENResources\\" + gameName + "\\TimeOfDay.ini" );
+    paths.push_back( "system\\GD3D11\\ZENResources\\TimeOfDay.ini" );
+    paths.push_back( "system\\GD3D11\\TimeOfDay.ini" );
+    GetSky()->LoadTimeOfDayTints( LoadedWorldInfo->WorldName, paths );
+}
+
 /** Loads resources created for this .ZEN */
 void GothicAPI::LoadCustomZENResources() {
     auto gameName = GetGameName();
@@ -5762,6 +6155,9 @@ void GothicAPI::LoadCustomZENResources() {
 
     // Load vegetation
     LoadVegetation( zen + ".veg" );
+
+    // Per-mesh world tessellation overrides (needs the sections, which exist by now)
+    GetWorldTessOverrides().Load( zen + ".wts" );
 }
 
 /** Saves resources created for this .ZEN */
@@ -5793,6 +6189,8 @@ void GothicAPI::SaveCustomZENResources() {
 
     // Save vegetation
     SaveVegetation( zen + ".veg" );
+
+    GetWorldTessOverrides().Save( zen + ".wts" );
 }
 
 /** Applys the suppressed textures */
@@ -5824,6 +6222,9 @@ void GothicAPI::ApplySuppressedSectionTextures() {
             }
         }
     }
+    // Backends that point into the section mesh maps (D3D12's GPU world keeps &MeshKey of every entry) must
+    // drop those pointers: the erased nodes are freed.
+    if ( Engine::GraphicsEngine ) Engine::GraphicsEngine->OnWorldMeshesChanged();
 }
 
 /** Resets the suppressed textures */
@@ -6034,6 +6435,11 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "General", "LowCloudDistance", float_to_string( s.LowCloudDistance, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "LowCloudSpeed", float_to_string( s.LowCloudSpeed, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "LowCloudSunLight", float_to_string( s.LowCloudSunLight, 2 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "DynamicWeather", to_string_locale_independent( s.DynamicWeather ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "WeatherVariety", float_to_string( s.WeatherVariety, 2 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "WeatherBias", float_to_string( s.WeatherBias, 2 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "TimeOfDayColor", float_to_string( s.TimeOfDayColor, 2 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "General", "SkyCoupling", float_to_string( s.SkyCoupling, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "EnableHDR", to_string_locale_independent( s.EnableHDR ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "HDRToneMap", to_string_locale_independent( s.HDRToneMap ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "EnableBloom", to_string_locale_independent( s.EnableBloom ? TRUE : FALSE ).c_str(), ini.c_str() );
@@ -6089,7 +6495,8 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "General", "FpsLimit", to_string_locale_independent( s.FpsLimit ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "General", "PausedFpsLimit", to_string_locale_independent( s.PausedFpsLimit ).c_str(), ini.c_str() );
     
-    auto res = Engine::GraphicsEngine->GetBackbufferResolution();
+    // The player's chosen resolution, not one the game fell back to because the window is on a smaller monitor.
+    auto res = Engine::GraphicsEngine->GetPreferredResolution();
     WritePrivateProfileStringA( "Display", "TextureQuality", to_string_locale_independent( s.textureMaxSize ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "AnisotropicFiltering", to_string_locale_independent( s.AnisotropicFiltering ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "Width", to_string_locale_independent( res.x ).c_str(), ini.c_str() );
@@ -6122,10 +6529,27 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "Display", "WindStrength", to_string_locale_independent( s.GlobalWindStrength ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterWaves", to_string_locale_independent( (int)s.WaterWaves ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterSimulation", to_string_locale_independent( (int)s.WaterSimulation ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WaterTessellation", to_string_locale_independent( s.WaterTessellation ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WaterTessellationMaxFactor", to_string_locale_independent( s.WaterTessellationMaxFactor ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WorldTessellation", to_string_locale_independent( s.WorldTessellation ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WorldTessellationMaxFactor", to_string_locale_independent( s.WorldTessellationMaxFactor ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WorldTessellationRange", float_to_string( s.WorldTessellationRange, 0 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WorldTessellationStrength", float_to_string( s.WorldTessellationStrength, 2 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "VisibilityBuffer", to_string_locale_independent( s.VisibilityBuffer ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "AccurateNormals", to_string_locale_independent( s.AccurateNormals ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "VisBufferResolve", to_string_locale_independent( s.VisBufferResolve ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapShading", to_string_locale_independent( s.HeightMapShading ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapDepth", float_to_string( s.HeightMapDepth, 1 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapShadowSteps", to_string_locale_independent( s.HeightMapShadowSteps ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapRange", float_to_string( s.HeightMapRange, 0 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapPom", to_string_locale_independent( s.HeightMapPom ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapPomSteps", to_string_locale_independent( s.HeightMapPomSteps ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "HeightMapSilhouettes", to_string_locale_independent( s.HeightMapSilhouettes ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterSeaState", float_to_string( s.WaterSeaState, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterWaveScale", float_to_string( s.WaterWaveScale, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterChoppiness", float_to_string( s.WaterChoppiness, 2 ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterWindAngle", float_to_string( s.WaterWindAngle, 1 ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Display", "WaterWindDrift", to_string_locale_independent( s.WaterWindDrift ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterSSRQuality", to_string_locale_independent( (int)s.WaterSSRQuality ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterReflectionMode", to_string_locale_independent( (int)s.WaterReflectionMode ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Display", "WaterRayTracing", to_string_locale_independent( (int)s.WaterRayTracing ).c_str(), ini.c_str() );
@@ -6203,6 +6627,19 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "SAO", "NumSamples", to_string_locale_independent( s.SaoSettings.NumSamples ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "SAO", "BlurSharpness", to_string_locale_independent( s.SaoSettings.BlurSharpness ).c_str(), ini.c_str() );
 
+    WritePrivateProfileStringA( "SSGI", "Enabled", to_string_locale_independent( s.SsgiSettings.Enabled ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "SSGI", "Intensity", to_string_locale_independent( s.SsgiSettings.Intensity ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "SSGI", "Radius", to_string_locale_independent( s.SsgiSettings.Radius ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "SSGI", "Quality", to_string_locale_independent( s.SsgiSettings.Quality ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "DDGI", "Enabled", to_string_locale_independent( s.DdgiSettings.Enabled ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "DDGI", "Intensity", to_string_locale_independent( s.DdgiSettings.Intensity ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "DDGI", "Spacing", to_string_locale_independent( s.DdgiSettings.Spacing ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "DDGI", "Quality", to_string_locale_independent( s.DdgiSettings.Quality ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "GI", "Contrast", to_string_locale_independent( s.GiLook.Contrast ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "GI", "Saturation", to_string_locale_independent( s.GiLook.Saturation ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "GI", "EffectLights", to_string_locale_independent( s.GiLook.EffectLights ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "GI", "FogGlow", to_string_locale_independent( s.GiLook.FogGlow ).c_str(), ini.c_str() );
+
     // XeGTAO (D3D12's AO_ASSAO implementation)
     WritePrivateProfileStringA( "GTAO", "QualityLevel", to_string_locale_independent( s.GtaoSettings.QualityLevel ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "GTAO", "DenoisePasses", to_string_locale_independent( s.GtaoSettings.DenoisePasses ).c_str(), ini.c_str() );
@@ -6226,10 +6663,18 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "Debug", "GpuVobOcclusionCulling", to_string_locale_independent( s.GpuVobOcclusionCulling ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "GpuScene", to_string_locale_independent( s.GpuScene ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "GpuWorld", to_string_locale_independent( s.GpuWorld ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "GpuWorldOcclusion", to_string_locale_independent( s.GpuWorldOcclusion ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "GpuWorldConeCulling", to_string_locale_independent( s.GpuWorldConeCulling ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "ShadowTriangleCulling", to_string_locale_independent( s.ShadowTriangleCulling ? TRUE : FALSE ).c_str(), ini.c_str() );
     // Persisted because it is not a live toggle: MorphGpu::IsActive() freezes it at load (it decides how the
     // morph vertex buffers get created), so the only way to turn it off is for the NEXT run.
     WritePrivateProfileStringA( "Debug", "GpuMorphFold", to_string_locale_independent( s.UseGpuMorphFold ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "GpuUploadRings", to_string_locale_independent( s.UseGpuUploadRings ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "GpuUploadConstants", to_string_locale_independent( s.UseGpuUploadConstants ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "GpuUploadVertices", to_string_locale_independent( s.UseGpuUploadVertices ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "GpuUploadDrawArgs", to_string_locale_independent( s.UseGpuUploadDrawArgs ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "UmaDirectBufferWrites", to_string_locale_independent( s.UseUmaDirectBufferWrites ? TRUE : FALSE ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "VertexPulling", to_string_locale_independent( s.VertexPulling ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "UseShadowAtlas", to_string_locale_independent( s.DebugSettings.FeatureSet.UseShadowAtlas ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "UseScreenSpaceShadowMask", to_string_locale_independent( s.DebugSettings.FeatureSet.UseScreenSpaceShadowMask ? TRUE : FALSE ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "GenerateAONormalsFromDepth", to_string_locale_independent( s.DebugSettings.FeatureSet.GenerateAONormalsFromDepth ? TRUE : FALSE ).c_str(), ini.c_str() );
@@ -6240,6 +6685,7 @@ XRESULT GothicAPI::SaveMenuSettings( const std::string& file ) {
     WritePrivateProfileStringA( "Debug", "UseMDIOverride", to_string_locale_independent( static_cast<int>( s.DebugSettings.FeatureSet.UseMDIOverride ) ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "UseLayeredRenderingOverride", to_string_locale_independent( static_cast<int>( s.DebugSettings.FeatureSet.UseLayeredRenderingOverride ) ).c_str(), ini.c_str() );
     WritePrivateProfileStringA( "Debug", "UseTransientAliasingOverride", to_string_locale_independent( static_cast<int>( s.DebugSettings.FeatureSet.UseTransientAliasingOverride ) ).c_str(), ini.c_str() );
+    WritePrivateProfileStringA( "Debug", "IntegratedGpuTuningOverride", to_string_locale_independent( static_cast<int>( s.DebugSettings.FeatureSet.IntegratedGpuTuningOverride ) ).c_str(), ini.c_str() );
 
     return XR_SUCCESS;
 }
@@ -6270,6 +6716,11 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
         s.LowCloudDistance = std::clamp( GetPrivateProfileFloatA( "General", "LowCloudDistance", ds.LowCloudDistance, ini.c_str() ), 0.45f, 4.0f );
         s.LowCloudSpeed = std::clamp( GetPrivateProfileFloatA( "General", "LowCloudSpeed", ds.LowCloudSpeed, ini.c_str() ), 0.0f, 10.0f );
         s.LowCloudSunLight = std::clamp( GetPrivateProfileFloatA( "General", "LowCloudSunLight", ds.LowCloudSunLight, ini.c_str() ), 0.0f, 4.0f );
+        s.DynamicWeather = GetPrivateProfileBoolA( "General", "DynamicWeather", ds.DynamicWeather, ini );
+        s.WeatherVariety = std::clamp( GetPrivateProfileFloatA( "General", "WeatherVariety", ds.WeatherVariety, ini.c_str() ), 0.0f, 1.0f );
+        s.WeatherBias = std::clamp( GetPrivateProfileFloatA( "General", "WeatherBias", ds.WeatherBias, ini.c_str() ), -1.0f, 1.0f );
+        s.TimeOfDayColor = std::clamp( GetPrivateProfileFloatA( "General", "TimeOfDayColor", ds.TimeOfDayColor, ini.c_str() ), 0.0f, 2.0f );
+        s.SkyCoupling = std::clamp( GetPrivateProfileFloatA( "General", "SkyCoupling", ds.SkyCoupling, ini.c_str() ), 0.0f, 1.0f );
         s.AtmosphericScattering = GetPrivateProfileBoolA( "General", "AtmosphericScattering", ds.AtmosphericScattering, ini );
         s.EnableHDR = GetPrivateProfileBoolA( "General", "EnableHDR", ds.EnableHDR, ini );
         s.HDRToneMap = GothicRendererSettings::E_HDRToneMap( GetPrivateProfileIntA( "General", "HDRToneMap", ds.HDRToneMap, ini.c_str() ) );
@@ -6442,10 +6893,40 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
             GothicRendererSettings::WATER_WAVES_OFF, GothicRendererSettings::WATER_WAVES_D3D11 ) );
         s.WaterSimulation = static_cast<GothicRendererSettings::E_WaterSimulation>( std::clamp<INT>( GetPrivateProfileIntA( "Display", "WaterSimulation", ds.WaterSimulation, ini.c_str() ),
             GothicRendererSettings::WATER_SIM_OFF, GothicRendererSettings::WATER_SIM_HIGH ) );
+        s.WaterTessellation = GetPrivateProfileBoolA( "Display", "WaterTessellation", ds.WaterTessellation, ini );
+        s.WaterTessellationMaxFactor = std::clamp<INT>( GetPrivateProfileIntA( "Display", "WaterTessellationMaxFactor", ds.WaterTessellationMaxFactor, ini.c_str() ), 4, 64 );
+        s.WorldTessellation = GetPrivateProfileBoolA( "Display", "WorldTessellation", ds.WorldTessellation, ini );
+        s.WorldTessellationMaxFactor = std::clamp<INT>( GetPrivateProfileIntA( "Display", "WorldTessellationMaxFactor", ds.WorldTessellationMaxFactor, ini.c_str() ), 1, 16 );
+        s.WorldTessellationRange = std::clamp( GetPrivateProfileFloatA( "Display", "WorldTessellationRange", ds.WorldTessellationRange, ini ), 500.0f, 20000.0f );
+        s.WorldTessellationStrength = std::clamp( GetPrivateProfileFloatA( "Display", "WorldTessellationStrength", ds.WorldTessellationStrength, ini ), 0.0f, 1.0f );
+        s.VisibilityBuffer = GetPrivateProfileBoolA( "Display", "VisibilityBuffer", ds.VisibilityBuffer, ini );
+        s.AccurateNormals = GetPrivateProfileBoolA( "Display", "AccurateNormals", ds.AccurateNormals, ini );
+        s.VisBufferResolve = GetPrivateProfileBoolA( "Display", "VisBufferResolve", ds.VisBufferResolve, ini );
+        // Debug views only, read but never saved: lets an automated run pick them without the menu.
+        s.DebugSettings.TAA.DisplayVisBuffer = std::clamp<INT>( GetPrivateProfileIntA( "Debug", "DisplayVisBuffer", 0, ini.c_str() ), 0, 3 );
+        s.DebugSettings.TAA.DisplayNormals = GetPrivateProfileBoolA( "Debug", "DisplayNormals", false, ini );
+        s.DebugSettings.TAA.DisplayVelocity = GetPrivateProfileBoolA( "Debug", "DisplayVelocity", false, ini );
+#ifdef PUBLIC_RELEASE
+        // Hidden in public builds; a stale ini must not switch it on
+        s.WaterTessellation = false;
+        s.WorldTessellation = false;
+#endif
+        s.HeightMapShading = GetPrivateProfileBoolA( "Display", "HeightMapShading", ds.HeightMapShading, ini );
+        s.HeightMapDepth = std::clamp( GetPrivateProfileFloatA( "Display", "HeightMapDepth", ds.HeightMapDepth, ini ), 0.0f, 50.0f );
+        s.HeightMapShadowSteps = std::clamp<INT>( GetPrivateProfileIntA( "Display", "HeightMapShadowSteps", ds.HeightMapShadowSteps, ini.c_str() ), 0, 32 );
+        s.HeightMapRange = std::clamp( GetPrivateProfileFloatA( "Display", "HeightMapRange", ds.HeightMapRange, ini ), 2000.0f, 20000.0f );
+        s.HeightMapPom = GetPrivateProfileBoolA( "Display", "HeightMapPom", ds.HeightMapPom, ini );
+        s.HeightMapPomSteps = std::clamp<INT>( GetPrivateProfileIntA( "Display", "HeightMapPomSteps", ds.HeightMapPomSteps, ini.c_str() ), 8, 64 );
+        s.HeightMapSilhouettes = GetPrivateProfileBoolA( "Display", "HeightMapSilhouettes", ds.HeightMapSilhouettes, ini );
+#ifdef PUBLIC_RELEASE
+        s.HeightMapShading = false;
+        s.HeightMapPom = false;
+#endif
         s.WaterSeaState = std::clamp( GetPrivateProfileFloatA( "Display", "WaterSeaState", ds.WaterSeaState, ini ), 0.0f, 3.0f );
         s.WaterWaveScale = std::clamp( GetPrivateProfileFloatA( "Display", "WaterWaveScale", ds.WaterWaveScale, ini ), 0.0f, 3.0f );
         s.WaterChoppiness = std::clamp( GetPrivateProfileFloatA( "Display", "WaterChoppiness", ds.WaterChoppiness, ini ), 0.0f, 2.0f );
         s.WaterWindAngle = std::clamp( GetPrivateProfileFloatA( "Display", "WaterWindAngle", ds.WaterWindAngle, ini ), -360.0f, 360.0f );
+        s.WaterWindDrift = GetPrivateProfileBoolA( "Display", "WaterWindDrift", ds.WaterWindDrift, ini );
         // Backward compat: legacy [Display]/WaterSSR bool maps to Medium/Disabled when the
         // new WaterSSRQuality key is absent.
         s.WaterSSRQuality = static_cast<GothicRendererSettings::E_WaterSSRQuality>(std::clamp<INT>(GetPrivateProfileIntA("Display", "WaterSSRQuality", ds.WaterSSRQuality, ini.c_str()), 0, 4));
@@ -6507,6 +6988,21 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
         s.SaoSettings.NumSamples = GetPrivateProfileIntA( "SAO", "NumSamples", defaultSAOSettings.NumSamples, ini.c_str() );
         s.SaoSettings.BlurSharpness = GetPrivateProfileFloatA( "SAO", "BlurSharpness", defaultSAOSettings.BlurSharpness, ini );
 
+        const SSGISettings& dSsgi = ds.SsgiSettings;
+        s.SsgiSettings.Enabled = GetPrivateProfileBoolA( "SSGI", "Enabled", dSsgi.Enabled, ini );
+        s.SsgiSettings.Intensity = std::clamp( GetPrivateProfileFloatA( "SSGI", "Intensity", dSsgi.Intensity, ini ), 0.0f, 8.0f );
+        s.SsgiSettings.Radius = std::clamp( GetPrivateProfileFloatA( "SSGI", "Radius", dSsgi.Radius, ini ), 0.5f, 30.0f );
+        s.SsgiSettings.Quality = std::clamp( static_cast<int>( GetPrivateProfileIntA( "SSGI", "Quality", dSsgi.Quality, ini.c_str() ) ), 0, 2 );
+        const DDGISettings& dDdgi = ds.DdgiSettings;
+        s.DdgiSettings.Enabled = GetPrivateProfileBoolA( "DDGI", "Enabled", dDdgi.Enabled, ini );
+        s.DdgiSettings.Intensity = std::clamp( GetPrivateProfileFloatA( "DDGI", "Intensity", dDdgi.Intensity, ini ), 0.0f, 4.0f );
+        s.DdgiSettings.Spacing = std::clamp( GetPrivateProfileFloatA( "DDGI", "Spacing", dDdgi.Spacing, ini ), 1.0f, 10.0f );
+        s.DdgiSettings.Quality = std::clamp( static_cast<int>( GetPrivateProfileIntA( "DDGI", "Quality", dDdgi.Quality, ini.c_str() ) ), 0, 2 );
+        s.GiLook.Contrast = std::clamp( GetPrivateProfileFloatA( "GI", "Contrast", ds.GiLook.Contrast, ini ), 0.0f, 1.0f );
+        s.GiLook.Saturation = std::clamp( GetPrivateProfileFloatA( "GI", "Saturation", ds.GiLook.Saturation, ini ), 0.0f, 2.0f );
+        s.GiLook.EffectLights = GetPrivateProfileBoolA( "GI", "EffectLights", ds.GiLook.EffectLights, ini );
+        s.GiLook.FogGlow = std::clamp( GetPrivateProfileFloatA( "GI", "FogGlow", ds.GiLook.FogGlow, ini ), 0.0f, 3.0f );
+
         // XeGTAO (D3D12's AO_ASSAO implementation)
         const GTAOSettings& dGtao = ds.GtaoSettings;
         s.GtaoSettings.QualityLevel = GetPrivateProfileIntA( "GTAO", "QualityLevel", dGtao.QualityLevel, ini.c_str() );
@@ -6540,8 +7036,16 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
         s.GpuVobOcclusionCulling = GetPrivateProfileBoolA( "Debug", "GpuVobOcclusionCulling", ds.GpuVobOcclusionCulling, ini );
         s.GpuScene = GetPrivateProfileBoolA( "Debug", "GpuScene", ds.GpuScene, ini );
         s.GpuWorld = GetPrivateProfileBoolA( "Debug", "GpuWorld", ds.GpuWorld, ini );
+        s.GpuWorldOcclusion = GetPrivateProfileBoolA( "Debug", "GpuWorldOcclusion", ds.GpuWorldOcclusion, ini );
+        s.GpuWorldConeCulling = GetPrivateProfileBoolA( "Debug", "GpuWorldConeCulling", ds.GpuWorldConeCulling, ini );
+        s.ShadowTriangleCulling = GetPrivateProfileBoolA( "Debug", "ShadowTriangleCulling", ds.ShadowTriangleCulling, ini );
         s.UseGpuMorphFold = GetPrivateProfileBoolA( "Debug", "GpuMorphFold", ds.UseGpuMorphFold, ini );
         s.UseGpuUploadRings = GetPrivateProfileBoolA( "Debug", "GpuUploadRings", ds.UseGpuUploadRings, ini );
+        s.UseGpuUploadConstants = GetPrivateProfileBoolA( "Debug", "GpuUploadConstants", ds.UseGpuUploadConstants, ini );
+        s.UseGpuUploadVertices = GetPrivateProfileBoolA( "Debug", "GpuUploadVertices", ds.UseGpuUploadVertices, ini );
+        s.UseGpuUploadDrawArgs = GetPrivateProfileBoolA( "Debug", "GpuUploadDrawArgs", ds.UseGpuUploadDrawArgs, ini );
+        s.UseUmaDirectBufferWrites = GetPrivateProfileBoolA( "Debug", "UmaDirectBufferWrites", ds.UseUmaDirectBufferWrites, ini );
+        s.VertexPulling = GetPrivateProfileBoolA( "Debug", "VertexPulling", ds.VertexPulling, ini );
         s.DebugSettings.FeatureSet.UseShadowAtlas = GetPrivateProfileBoolA( "Debug", "UseShadowAtlas", ds.DebugSettings.FeatureSet.UseShadowAtlas, ini );
         s.DebugSettings.FeatureSet.UseScreenSpaceShadowMask = GetPrivateProfileBoolA( "Debug", "UseScreenSpaceShadowMask", ds.DebugSettings.FeatureSet.UseScreenSpaceShadowMask, ini );
         s.DebugSettings.FeatureSet.GenerateAONormalsFromDepth = GetPrivateProfileBoolA( "Debug", "GenerateAONormalsFromDepth", ds.DebugSettings.FeatureSet.GenerateAONormalsFromDepth, ini );
@@ -6560,6 +7064,7 @@ XRESULT GothicAPI::LoadMenuSettings( const std::string& file ) {
         s.DebugSettings.FeatureSet.UseMDIOverride = readFeatureOverride( "UseMDIOverride", ds.DebugSettings.FeatureSet.UseMDIOverride );
         s.DebugSettings.FeatureSet.UseLayeredRenderingOverride = readFeatureOverride( "UseLayeredRenderingOverride", ds.DebugSettings.FeatureSet.UseLayeredRenderingOverride );
         s.DebugSettings.FeatureSet.UseTransientAliasingOverride = readFeatureOverride( "UseTransientAliasingOverride", ds.DebugSettings.FeatureSet.UseTransientAliasingOverride );
+        s.DebugSettings.FeatureSet.IntegratedGpuTuningOverride = readFeatureOverride( "IntegratedGpuTuningOverride", ds.DebugSettings.FeatureSet.IntegratedGpuTuningOverride );
 
         // Fix the resolution if the players maximum resolution got lower
         /*RECT r;
@@ -6836,6 +7341,30 @@ void GothicAPI::RemoveFlash( zCFlash* flash ) {
     State->FlashVisuals.erase( flash );
 }
 
+void GothicAPI::QueueVobRemoval( zCVob* vob ) {
+    if ( !vob || !vob->GetHomeWorld() ) return;   // already out of the world: nothing to remove
+    if ( std::ranges::find( PendingVobRemovals, vob ) != PendingVobRemovals.end() ) return;
+    zCObject_AddRef( vob );
+    PendingVobRemovals.push_back( vob );
+}
+
+void GothicAPI::FlushPendingVobRemovals() {
+    if ( PendingVobRemovals.empty() ) return;
+    // Removal can queue more (a removed vob's subtree), so swap out first.
+    std::vector<zCVob*> pending;
+    pending.swap( PendingVobRemovals );
+    for ( zCVob* vob : pending ) {
+        // Our reference keeps it alive; it may have left the world on its own since.
+        zCWorld* world = vob->GetHomeWorld();
+        if ( world && world == LoadedWorldInfo->MainWorld ) {
+            world->RemoveVobLikeEngine( vob );
+        } else if ( world ) {
+            world->RemoveVob( vob );
+        }
+        zCObject_Release( vob );   // may destroy it now
+    }
+}
+
 /** Add this frame thunder poly strip */
 void GothicAPI::AddThunderPolyStrip( zCPolyStrip* polyStrip ) {
     FrameThunderPolyStrips.emplace_back(polyStrip);
@@ -6900,6 +7429,7 @@ std::map<zCTexture*, ParticleRenderInfo>& GothicAPI::GetFrameParticleInfo() {
 }
 
 std::map<zCTexture*, std::vector<ParticleInstanceInfo>>& GothicAPI::GetFrameParticles() { return State->FrameParticles; }
+std::vector<EffectLightInfo>& GothicAPI::GetFrameEffectLights() { return State->FrameEffectLights; }
 const std::list<GVegetationBox*>& GothicAPI::GetVegetationBoxes() { return State->VegetationBoxes; }
 const gtl::flat_hash_map<zCProgMeshProto*, MeshVisualInfo*>& GothicAPI::GetStaticMeshVisuals() { return State->StaticMeshVisuals; }
 gtl::flat_hash_map<zCVobLight*, VobLightInfo*>& GothicAPI::GetVobLightMap() { return State->VobLightMap; }
@@ -7018,14 +7548,12 @@ void GothicAPI::CreatezCPolygonsForSections() {
 
                 first.Material->SetAlphaFunc( zMAT_ALPHA_FUNC_NONE );
 
-                // The world mesh only keeps WorldVertexCPU now, so rebuild the full vertices this wants.
-                // Per-vertex normals come out zero; zCPolygon::CalcNormal() still derives the polygon plane
+                // The world mesh only keeps positions now (WorldVertexCPU), so rebuild the full vertices this
+                // wants. Normals and UVs come out zero; zCPolygon::CalcNormal() still derives the polygon plane
                 // from the positions, which is what the BSP/collision side of this path uses.
                 std::vector<ExVertexStruct> rebuilt( second->CpuVertices.size() );
                 for ( size_t v = 0; v < second->CpuVertices.size(); ++v ) {
                     rebuilt[v].Position = second->CpuVertices[v].Position;
-                    rebuilt[v].TexCoord = second->CpuVertices[v].TexCoord;
-                    rebuilt[v].TexCoord2 = second->CpuVertices[v].TexCoord2;
                 }
 
                 WorldConverter::ConvertExVerticesTozCPolygons( rebuilt, second->Indices, first.Material, section.SectionPolygons );
@@ -7043,7 +7571,7 @@ void GothicAPI::CollectPolygonsInAABB( const zTBBox3D& bbox, zCPolygon**& polyLi
     CollectPolygonsInAABBRec( &State->BspLeafVobLists[LoadedWorldInfo->BspTree->GetRootNode()], bbox, list );
 
     // Give out data to calling function
-    polyList = &list[0];
+    polyList = list.empty() ? nullptr : list.data();
     numFound = list.size();
 }
 
@@ -7416,12 +7944,15 @@ static void CollectVisibleVobsHelper( BspInfo* base,
             return;
         }
 
-        zTBBox3D nodeBox = base->OriginalNode->BBox3D;
+        // ExpandedBBox, not OriginalNode->BBox3D: tall VOBs over flat ground leaves reach far above the
+        // leaf's polygons and must not be culled with them (see BspInfo::ExpandedBBox).
+        const zTBBox3D& expandedBox = base->ExpandedBBox;
+        zTBBox3D nodeBox = expandedBox;
         float nodeYMax = std::min( yMaxWorld, camPos.y );
-        nodeYMax = std::max( nodeYMax, base->OriginalNode->BBox3D.Max.y );
+        nodeYMax = std::max( nodeYMax, expandedBox.Max.y );
         nodeBox.Max.y = nodeYMax;
 
-        float distSq = Toolbox::ComputePointAABBDistanceSq( camPos, base->OriginalNode->BBox3D.Min, base->OriginalNode->BBox3D.Max );
+        float distSq = Toolbox::ComputePointAABBDistanceSq( camPos, expandedBox.Min, expandedBox.Max );
         ContainmentType clipResult = inheritedContainment;
         if ( distSq < vobOutdoorDistSq ) {
             if ( skipVobFrustumCull ) {
@@ -7675,7 +8206,7 @@ void GothicAPI::CollectVisibleVobs( const RndCullContext& ctx ) {
             ctx,
             &bspVobVisitor,
             ContainmentType::INTERSECTS,
-            Engine::GAPI->GetLoadedWorldInfo()->BspTree->GetRootNode()->BBox3D.Max.y
+            root->ExpandedBBox.Max.y
         );
         ZoneText( "vobs", std::size( "vobs" ) - 1 );
         ZoneValue( bspVobVisitor.GetSeenVobs() );

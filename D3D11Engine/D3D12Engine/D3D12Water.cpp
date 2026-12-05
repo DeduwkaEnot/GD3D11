@@ -98,8 +98,15 @@ namespace {
         UINT OceanDerivIndex;
         float OceanTile[4];           // cascade tile sizes (m), 0 = unused
         float OceanParams[4];         // N, world units per metre, -, -
+        float OceanDirection[4];      // wind drift (rad), shore swell height (world units), -, -
+
+        XMFLOAT3 SunGlint;            // sun reflection colour, gamma (WaterSunGlintColor)
+        UINT SkyEnvIndex;             // sky-IBL radiance cube; 0xFFFFFFFF => reflect_cube.dds only
+        float SkyEnvMip;
+        float SkyCoupling;            // GSky::GetSkyCoupling
+        float SkyPad[2];
     };
-    static_assert( sizeof( WaterCBData ) == 336, "WaterCBData must match Water.hlsl's b2 layout" );
+    static_assert( sizeof( WaterCBData ) == 384, "WaterCBData must match Water.hlsl's b2 layout" );
 
     // Resting state of the water copies: the water PS and the sky-average compute pass both read them.
     constexpr D3D12_RESOURCE_STATES kWaterCopyReadState =
@@ -151,7 +158,7 @@ bool D3D12GraphicsEngine::CreateWaterConstantBuffers() {
     cbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
     for ( UINT i = 0; i < kBackBufferCount; ++i ) {
-        if ( FAILED( m_Rhi->CreateResource( uploadAlloc.HeapType, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, m_WaterCB[i].ReleaseAndGetAddressOf() ) ) ) {
+        if ( FAILED( CreateGpuReadRing( cbDesc, m_WaterCB[i], GpuRing::Constants ) ) ) {
             Logging::Wrn( "D3D12: failed to create the water constant buffer." );
             return false;
         }
@@ -386,6 +393,16 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
     const bool oceanSimulated = m_Ocean && !g_FrameWaterSurfaces[1].empty() && m_Pipelines.Water.OceanPSO && m_Pipelines.Water.OceanDepthPrepassPSO
         && m_Ocean->Update( Engine::GAPI->GetRendererState().RendererSettings );
 
+    // Tessellated wave water: only the smooth DX11 mode (Original is piecewise constant per cell), same build gate as WaveAnimation
+    bool waveWaterTess = false;
+#ifdef BUILD_GOTHIC_2_6_fix
+    {
+        const auto& rs = Engine::GAPI->GetRendererState().RendererSettings;
+        waveWaterTess = rs.WaterTessellation && rs.WaterWaves == GothicRendererSettings::WATER_WAVES_D3D11
+            && m_Pipelines.Water.TessPSO && m_Pipelines.Water.TessDepthPrepassPSO;
+    }
+#endif
+
     // ViewProj — identical derivation to DrawWorldMesh (water verts are already world-space).
     XMMATRIX view = Engine::GAPI->GetViewMatrixXM();
     Engine::GAPI->SetViewTransformXM( view );
@@ -492,6 +509,8 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
         cb.DistortionIndex = ( m_DistortionTexture && m_DistortionTexture->HasSRV() )
             ? m_DistortionTexture->GetSrvSlot() : m_BlackTexture->GetSrvSlot();
         cb.ReflectionCubeIndex = m_ReflectionCubeSrvSlot;   // UINT_MAX => shader skips the cube
+        cb.SkyEnvIndex = UINT_MAX;                          // set with the sky constants below
+        cb.SunGlint = XMFLOAT3( 1.2f, 0.6f, 0.2f );
         SsrStepsForQuality( settings.WaterSSRQuality, cb.SsrMaxSteps, cb.SsrRefineSteps );
         // Underwater the trace is invalid — it assumes the eye sits above the surface, so from below it
         // marches up through the water body and mirrors the shoreline over the underwater view. 0 steps
@@ -531,7 +550,10 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
             for ( int c = 0; c < cascades.count; ++c ) cb.OceanTile[c] = cascades.c[c].length;
             cb.OceanParams[0] = static_cast<float>( cascades.size );
             cb.OceanParams[1] = OceanFFT::UnitsPerMetre;
+            cb.OceanDirection[0] = OceanFFT::GetSurface().WindDrift();
         }
+        cb.OceanDirection[1] = oceanSimulated ? OceanFFT::GetSurface().SwellHeight() : 22.0f;   // the shore swell
+        cb.OceanParams[3] = static_cast<float>( std::clamp( settings.WaterTessellationMaxFactor, 4, 64 ) );
         cb.SkyAverageIndex = skyAverageReady ? m_WaterSkyAverageSrvSlot : UINT_MAX;
         // Same build gate as D3D11's SHD_WATERANI. The Z-prepass shares the VS, so its depth moves with the waves.
 #ifdef BUILD_GOTHIC_2_6_fix
@@ -550,6 +572,24 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
             const auto& atmo = sky->GetAtmosphereCB();
             memcpy( m_WaterCBMapped[m_FrameIndex] + kWaterAtmosphereCbOffset, &atmo, sizeof( atmo ) );
             cb.UseAtmosphere = 1;
+
+            // Sun glint: the legacy orange-to-white ramp by sun height. Sky coupling keeps its brightness but takes
+            // the hue of the light that actually reaches the ground (sky transmittance, time of day, day kinds).
+            const float h = std::clamp( atmo.AC_LightPos.y, 0.0f, 1.0f );
+            const XMFLOAT3 legacy( std::lerp( 1.2f, 5.0f, h ), std::lerp( 0.6f, 5.0f, h ), std::lerp( 0.2f, 5.0f, h ) );
+            cb.SunGlint = legacy;
+            cb.SkyCoupling = sky->GetSkyCoupling();
+            if ( cb.SkyCoupling > 0.0f ) {
+                const XMFLOAT3 sun = sky->GradeSunColor( XMFLOAT3( settings.SunLightColor.x, settings.SunLightColor.y, settings.SunLightColor.z ) );
+                auto luma = []( const XMFLOAT3& c ) { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; };
+                const float k = luma( legacy ) / std::max( luma( sun ), 1e-3f );
+                cb.SunGlint = XMFLOAT3( std::lerp( legacy.x, sun.x * k, cb.SkyCoupling ), std::lerp( legacy.y, sun.y * k, cb.SkyCoupling ),
+                    std::lerp( legacy.z, sun.z * k, cb.SkyCoupling ) );
+            }
+            // The reflection fallback follows the live sky (sky-IBL cube) where that cube is built and readable
+            cb.SkyEnvIndex = ( cb.SkyCoupling > 0.0f && m_SkyIblResourcesReady && m_SkyIblValid && m_SkyEnvInReadState
+                && m_SkyEnvSrvSlot != UINT_MAX && settings.SkyIblIntensity > 0.0f ) ? m_SkyEnvSrvSlot : UINT_MAX;
+            cb.SkyEnvMip = 1.0f;
         } else {
             memset( m_WaterCBMapped[m_FrameIndex] + kWaterAtmosphereCbOffset, 0, sizeof( AtmosphereConstantBuffer ) );
         }
@@ -558,6 +598,7 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
     }
 
     m_CmdList->SetGraphicsRootSignature( m_Pipelines.Water.RootSig.Get() );
+    BindWorldPull( m_CmdList, m_Pipelines.Water.PullRootParam );
     m_CmdList->SetGraphicsRoot32BitConstants( 0, 16, &viewProj, 0 );
     if ( copiesReady ) {
         m_CmdList->SetGraphicsRootConstantBufferView( 2, m_WaterCBGpu[m_FrameIndex] );                                  // b2 water
@@ -589,6 +630,19 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
     m_CmdList->SetGraphicsRootDescriptorTable( 1, blackSrv );
     m_CmdList->SetGraphicsRoot32BitConstant( 4, 0u, 0 );   // b3 IsOcean, set per batch in the color loop
 
+    // Per bucket: 0 = triangles, 1 = FFT ocean, 2 = tessellated wave water. Both passes ask here, so they always agree.
+    auto pickWaterPso = [&]( UINT ocean, bool depth ) -> Rhi::PipelineState* {
+        if ( ocean == 1 && oceanSimulated && copiesReady )
+            return depth ? PullPick( m_Pipelines.Water.OceanDepthPrepassPSO.Get(), m_Pipelines.Water.OceanDepthPrepassPSOPull.Get() )
+                         : PullPick( m_Pipelines.Water.OceanPSO.Get(), m_Pipelines.Water.OceanPSOPull.Get() );
+        if ( waveWaterTess && copiesReady )
+            return depth ? PullPick( m_Pipelines.Water.TessDepthPrepassPSO.Get(), m_Pipelines.Water.TessDepthPrepassPSOPull.Get() )
+                         : PullPick( m_Pipelines.Water.TessPSO.Get(), m_Pipelines.Water.TessPSOPull.Get() );
+        return depth ? PullPick( m_Pipelines.Water.DepthPrepassPSO.Get(), m_Pipelines.Water.DepthPrepassPSOPull.Get() )
+                     : PullPick( m_Pipelines.Water.PSO.Get(), m_Pipelines.Water.PSOPull.Get() );
+    };
+    auto isTessellated = [&]( UINT ocean ) { return copiesReady && ( ( ocean == 1 && oceanSimulated ) || waveWaterTess ); };
+
     // === Z-Prepass === (mirrors D3D11's DrawWaterSurfaces::ZPrepass)
     // The color pass below is depth-read-only, so without this the main depth buffer would still hold the
     // geometry BEHIND the water surface (or the reversed-Z far plane over open ocean) at every water pixel.
@@ -599,9 +653,9 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
     if ( m_Pipelines.Water.DepthPrepassPSO ) {
         DX_ZONE( m_CmdList.Get(), "Water Z-Prepass" );
         for ( UINT ocean = 0; ocean < 2; ++ocean ) {
-            const bool tessellated = ocean == 1 && oceanSimulated && copiesReady;   // the CB only carries the FFT when the copies exist
-            m_CmdList->SetPipelineState( ( tessellated ? m_Pipelines.Water.OceanDepthPrepassPSO : m_Pipelines.Water.DepthPrepassPSO ).Get() );
-            m_CmdList->IASetPrimitiveTopology( tessellated ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+            // The CB only carries the FFT and the wave parameters when the copies exist
+            m_CmdList->SetPipelineState( pickWaterPso( ocean, true ) );
+            m_CmdList->IASetPrimitiveTopology( isTessellated( ocean ) ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
             for ( auto const& [tex, meshes] : g_FrameWaterSurfaces[ocean] ) {
                 for ( MeshInfo* mesh : meshes ) {
                     if ( !mesh || mesh->Indices.empty() ) continue;
@@ -659,6 +713,7 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
         }
         // The trace left a compute root signature and PSO bound; the color pass below rebinds its graphics state.
         m_CmdList->SetGraphicsRootSignature( m_Pipelines.Water.RootSig.Get() );
+        BindWorldPull( m_CmdList, m_Pipelines.Water.PullRootParam );
         m_CmdList->SetGraphicsRoot32BitConstants( 0, 16, &viewProj, 0 );
         m_CmdList->SetGraphicsRootConstantBufferView( 2, m_WaterCBGpu[m_FrameIndex] );
         m_CmdList->SetGraphicsRootConstantBufferView( 3, m_WaterCBGpu[m_FrameIndex] + kWaterAtmosphereCbOffset );
@@ -666,9 +721,8 @@ void D3D12GraphicsEngine::DrawWaterSurfaces() {
 
     unsigned int drawnIndices = 0;
     for ( UINT ocean = 0; ocean < 2; ++ocean ) {
-    const bool tessellated = ocean == 1 && oceanSimulated;
-    m_CmdList->SetPipelineState( ( tessellated ? m_Pipelines.Water.OceanPSO : m_Pipelines.Water.PSO ).Get() );
-    m_CmdList->IASetPrimitiveTopology( tessellated ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+    m_CmdList->SetPipelineState( pickWaterPso( ocean, false ) );
+    m_CmdList->IASetPrimitiveTopology( isTessellated( ocean ) ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
     for ( auto const& [tex, meshes] : g_FrameWaterSurfaces[ocean] ) {
         D3D12_GPU_DESCRIPTOR_HANDLE srv = blackSrv;
         if ( tex && tex->CacheIn( 0.6f ) == zRES_CACHED_IN ) {

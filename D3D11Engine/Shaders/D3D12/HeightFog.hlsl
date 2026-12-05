@@ -15,6 +15,10 @@
 // the two real constant buffers (b0 height fog, b1 atmosphere) are root CBVs.
 
 #include "include/AtmosphericScattering.hlsl"    // declares cbuffer Atmosphere : register(b1)
+#include "include/ForwardPlusTypes.hlsl"           // NUM_CSM_CASCADES for ShadowCB
+#define SHADOWCB_REGISTER b3                       // only its DDGI block: fog lit by the probes
+#include "include/ShadowCB.hlsl"
+#include "include/DDGISample.hlsl"
 
 //--------------------------------------------------------------------------------------
 // Constant buffers
@@ -38,6 +42,11 @@ cbuffer PFXBuffer : register( b0 )
 
     float2 HF_ProjAB;
     float2 HF_JitterOffset;
+
+    float4 HF_SunGlow;         // rgb = time-of-day glow toward a low sun (0 = off), see GSky::UpdateTimeOfDayGrade
+    float4 HF_NightFog;        // rgb = open-sky night haze (day kinds may tint it), w = 1 when set
+    float4 HF_SkyHaze;         // x = sky-coupled haze weight (0 = off), y = Mie g, z = 1 / dome horizon luma
+    float4 HF_Glaze;           // golden glaze: x = azimuth lift, y = gain, z = haze floor start distance, w = floor coverage
 };
 
 cbuffer FogCompositeCB : register( b2 )
@@ -100,7 +109,63 @@ float ComputeVolumetricFog( float3 cameraToWorldPos, float3 posOriginal )
     return exp( -HF_GlobalDensity * w * fogInt );
 }
 
-float4 ComputeHeightFog( float2 texcoord )
+// How open to the sky the viewer's surroundings are, from the rain/sky occlusion map in ShadowCB (the map
+// PBRLighting.hlsl's SampleSkyVisibility reads; no comparison sampler here, so the compare is done by hand).
+// 1 = open sky or no map, 0 = roofed. The camera and a ring around it, soft-compared, so walking through a
+// doorway fades over a few metres rather than flipping the frame.
+float FogOpenAt( Texture2D occMap, float2 texel, float3 p, float zPerWorld )
+{
+    float4 clip = mul( float4( p, 1.0 ), RainViewProj );
+    float2 uv = clip.xy * float2( 0.5, -0.5 ) + 0.5;
+    if ( any( uv < 0.0 ) || any( uv > 1.0 ) || clip.z < 0.0 || clip.z > 1.0 ) return 1.0;
+    // normal-Z occluder depth: open where the point lies at or in front of the nearest caster. Bilinear PCF by hand.
+    float4 occ = occMap.GatherRed( SS_PointClamp, uv );   // (-,+) (+,+) (+,-) (-,-) texel order
+    float4 open = step( clip.z - 30.0 * zPerWorld, occ );
+    float2 f = frac( uv / texel - 0.5 );
+    return lerp( lerp( open.w, open.z, f.x ), lerp( open.x, open.y, f.x ), f.y );
+}
+
+float FogViewerSkyVisibility( float3 cameraPos )
+{
+    [branch]
+    if ( RainShadowIndex == 0xFFFFFFFFu ) return 1.0;
+    Texture2D occMap = GD_HEAP( RainShadowIndex );
+    float w, h;
+    occMap.GetDimensions( w, h );
+    const float2 texel = float2( 1.0 / w, 1.0 / h );
+    const float zPerWorld = length( float3( RainViewProj._13, RainViewProj._23, RainViewProj._33 ) );
+
+    float open = FogOpenAt( occMap, texel, cameraPos, zPerWorld );
+    [unroll]
+    for ( uint d = 0; d < 8; ++d )
+    {
+        float a = d * ( 3.14159265 / 4.0 );
+        open += FogOpenAt( occMap, texel, cameraPos + float3( cos( a ), 0.0, sin( a ) ) * 300.0, zPerWorld );
+    }
+    return open / 9.0;
+}
+
+// How much of the air between the eye and a surface lies under open sky: six soft tests in the air along the
+// view ray. Only consulted while the viewer is under cover (see ComputeHeightFog), where it keeps a long
+// corridor covered to its end and lets a doorway's view of the valley have its outdoor haze.
+float FogRaySkyVisibility( float3 cameraPos, float3 surfacePos )
+{
+    [branch]
+    if ( RainShadowIndex == 0xFFFFFFFFu ) return 1.0;
+    Texture2D occMap = GD_HEAP( RainShadowIndex );
+    float w, h;
+    occMap.GetDimensions( w, h );
+    const float2 texel = float2( 1.0 / w, 1.0 / h );
+    const float zPerWorld = length( float3( RainViewProj._13, RainViewProj._23, RainViewProj._33 ) );
+
+    float open = 0.0;
+    [unroll]
+    for ( uint k = 0; k < 6; ++k )
+        open += FogOpenAt( occMap, texel, lerp( cameraPos, surfacePos, ( k + 0.5 ) / 6.0 ), zPerWorld );
+    return open / 6.0;
+}
+
+float4 ComputeHeightFog( float2 texcoord, out float3 glaze )
 {
     Texture2D depthTex = GD_HEAP( HFC_DepthIndex );
 
@@ -117,7 +182,7 @@ float4 ComputeHeightFog( float2 texcoord )
     // Darken / lighten the fog based on the day/night cycle (values copied from the D3D11 composition shader).
     float3 nightFogColor = float3( 0.12f, 0.18f, 0.27f );
     float nightTimeBlend = saturate( -AC_LightPos.y * 4.0f );
-    color = lerp( color, nightFogColor, nightTimeBlend );
+    color = lerp( color, HF_NightFog.w > 0.5f ? HF_NightFog.rgb : nightFogColor, nightTimeBlend );
 
     float darknessFactor = 2.5f;
     // AC_LightPos is a cbuffer scalar (frame-uniform), not per-pixel data.
@@ -126,10 +191,51 @@ float4 ComputeHeightFog( float2 texcoord )
         darknessFactor -= ( AC_LightPos.y * 0.8f );
     }
 
+    // Haze under a roof is not lit by the sky, so it must not follow the clock: covered pixels take the night
+    // look (dim, blue-grey) at any hour. Fog Glow below still adds the probes' local light (torches) to it.
+    // A viewer under open sky always sees outdoor haze: testing the coarse map out in the scene turned every
+    // tree canopy and overhang into blocks of night colour. Only a covered viewer consults the view ray.
+    float viewerVis = FogViewerSkyVisibility( HF_CameraPosition );
+    float skyVis = viewerVis;
+    [branch]
+    if ( viewerVis < 0.999 )
+        skyVis = lerp( FogRaySkyVisibility( HF_CameraPosition, posOriginal ), 1.0, viewerVis );
+    color = lerp( nightFogColor, color, skyVis );
+    darknessFactor = lerp( 2.5f, darknessFactor, skyVis );
+
     // Never let the fog become a 100% solid wall of color.
     float maxFogOpacity = 0.85f;
 
-    return float4( saturate( color / darknessFactor ), saturate( fog ) * maxFogOpacity );
+    float3 fogRgb = saturate( color / darknessFactor );
+    // The haze follows the sky behind it: brighter toward a low sun, darker and shifted away from it.
+    fogRgb = SkyCoupledHaze( GetAtmosphere(), fogRgb, posOriginal - HF_CameraPosition, HF_SkyHaze, skyVis );
+    // Dawn and dusk: haze toward a low sun forward-scatters its warm light. Covered haze sees no sun.
+    float3 sunGlow = TimeOfDaySunGlow( HF_SunGlow.rgb, AC_LightPos, posOriginal - HF_CameraPosition ) * skyVis;
+    fogRgb = saturate( fogRgb + sunGlow );
+    // Sky coupling: the glow is also in-scattered sunlight ADDED over the scene (see PSComposite), so thin haze in
+    // front of dark trees reads as a golden glaze rather than a khaki mix of gold fog and green leaves.
+    // Only through air: the floor that lets it show over thin haze fades in with distance, so near trees and roofs
+    // in front of the sun are not painted orange (the fog coverage below already rises with distance itself).
+    float glazeCover = max( saturate( fog ) * maxFogOpacity,
+        HF_Glaze.w * smoothstep( HF_Glaze.z, HF_Glaze.z + 9500.0, length( posOriginal - HF_CameraPosition ) ) );
+    // A higher sun (07:00) still lights the haze band along the horizon under it: there the lobe follows the
+    // sun's azimuth, fading out upward so it does not stand in the sky as a column.
+    float3 glazeGlow = sunGlow;
+    [branch] if ( HF_Glaze.x > 0.0 )
+    {
+        float3 v = posOriginal - HF_CameraPosition;
+        float3 flatSun = float3( AC_LightPos.x, 0.0, AC_LightPos.z );
+        float3 flatView = float3( v.x, 0.0, v.z );
+        [branch] if ( dot( flatSun, flatSun ) > 1e-6 && dot( flatView, flatView ) > 1e-6 )
+        {
+            float3 azGlow = TimeOfDaySunGlow( HF_SunGlow.rgb, normalize( flatSun ), flatView ) * skyVis;
+            float band = 1.0 - smoothstep( 0.0, 0.25, normalize( v ).y );
+            glazeGlow = max( sunGlow, azGlow * ( HF_Glaze.x * band ) );
+        }
+    }
+    glaze = glazeGlow * ( HF_SkyHaze.x * HF_Glaze.y ) * glazeCover;
+
+    return float4( fogRgb, saturate( fog ) * maxFogOpacity );
 }
 
 //--------------------------------------------------------------------------------------
@@ -154,9 +260,22 @@ float4 PSComposite( VS_OUT i ) : SV_TARGET
     // across the draw, so these branches cost nothing.
     if ( HFC_Flags & FOGFLAG_HEIGHTFOG )
     {
-        float4 fog = ComputeHeightFog( i.uv );
+        float3 glaze;
+        float4 fog = ComputeHeightFog( i.uv, glaze );
         rgb = fog.rgb * fog.a;   // premultiplied — see the file header
         alpha = fog.a;
+        // Golden glaze: light, so the scene behind is not dimmed; a floor of haze lets it show over near ground too
+        rgb += glaze * 0.8;
+        // Fog Glow: the haze picks up the probes' local light (torches, spells, bounce). Added light, so the
+        // scene behind is not dimmed; a thin floor of haze keeps it visible where Gothic's fog is near zero.
+        [branch] if ( DdgiIrradianceIndex != 0u && GiFogGlow > 0.0 )
+        {
+            Texture2D depthTex = GD_HEAP( HFC_DepthIndex );
+            float3 vpos = VSPositionFromDepth( depthTex.SampleLevel( SS_PointClamp, i.uv, 0 ).r, i.uv );
+            float3 wpos = mul( float4( vpos, 1 ), HF_InvView ).xyz;
+            float haze = max( fog.a, 0.06 );
+            rgb += DdgiFogLight( DdgiVolumeFromCB(), HF_CameraPosition, wpos, DdgiFlatAmbient(), SS_LinearClamp ) * ( DdgiIntensity * GiFogGlow * haze );
+        }
     }
 
     if ( HFC_Flags & FOGFLAG_GODRAYS )

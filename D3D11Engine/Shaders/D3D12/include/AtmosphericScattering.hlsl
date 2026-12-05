@@ -25,7 +25,8 @@ static const float NIGHT_BRIGHTNESS = 2.0f;
     float3 AC_Wavelength; float AC_RayleighScaleDepth; \
     float AC_RayleighOverScaleDepth; int AC_nSamples; float AC_fSamples; float AC_CameraHeight; \
     float3 AC_CameraPos; float AC_Time; float3 AC_LightPos; float AC_SceneWettness; \
-    float3 AC_SpherePosition; float AC_RainFXWeight;
+    float3 AC_SpherePosition; float AC_RainFXWeight; \
+    float4 AC_Weather;
 
 // ATMOSPHERE_BINDLESS: no b1 cbuffer; the includer passes AtmosphereData (e.g. from a heap CBV) to every function.
 struct AtmosphereData { ATMOSPHERE_FIELDS };
@@ -55,6 +56,7 @@ AtmosphereData GetAtmosphere()
     a.AC_SceneWettness = AC_SceneWettness;
     a.AC_SpherePosition = AC_SpherePosition;
     a.AC_RainFXWeight = AC_RainFXWeight;
+    a.AC_Weather = AC_Weather;
     return a;
 }
 #endif
@@ -132,6 +134,18 @@ float3 ApplyAtmosphericScatteringGround( AtmosphereData a, float3 worldPosition,
         outColor = dayColor + nightColor * nightWeight;
 
     return outColor;
+}
+
+// Time-of-day haze glow toward a low sun (GSky::UpdateTimeOfDayGrade's SunGlow, 0 = off): a broad forward-
+// scattering lobe plus a tighter halo, both in gamma space, added to the fog colour before it is composited.
+float3 TimeOfDaySunGlow( float3 glow, float3 sunDir, float3 viewVec )
+{
+    [branch]
+    if ( max( glow.r, max( glow.g, glow.b ) ) <= 0.0 )
+        return 0.0;
+    float mu = saturate( dot( normalize( viewVec ), sunDir ) );
+    float mu2 = mu * mu, mu4 = mu2 * mu2, mu8 = mu4 * mu4;
+    return glow * ( 0.55 * mu4 + 0.9 * mu8 * mu8 * mu8 );
 }
 
 // --- Sky-dome half (Shaders/D3D12/Sky.hlsl) -------------------------------------------------------------
@@ -234,6 +248,36 @@ float3 AC_ScatterSkyDirection( AtmosphereData a, float3 dir, float mieG )
     float c = dot( a.AC_CameraPos, a.AC_CameraPos ) - a.AC_OuterRadius * a.AC_OuterRadius;
     float t = -b + sqrt( max( b * b - c, 0.0 ) );
     return AC_ScatterSkyShell( a, a.AC_CameraPos + dir * t, mieG );
+}
+
+// Sky-coupled haze (GSky::GetSkyCoupling, D3D12 height fog and transparency fog). The haze keeps its tuned colour
+// (world fog, time of day, day kinds) and the dome only modulates it by direction: the dome's radiance just above
+// the horizon in the view direction, relative to its mean all around. So the haze glows toward a low sun, sinks
+// and shifts hue away from it, and follows the sky the dome draws without taking over its (much bluer, paler)
+// colour. Fades out below the horizon, where the night fog takes over.
+//   skyHaze:    x = weight (0 = off), y = Mie g, z = 1 / mean horizon luma
+float3 SkyCoupledHaze( AtmosphereData a, float3 fogRgb, float3 viewVec, float4 skyHaze, float openSky )
+{
+    [branch]
+    if ( skyHaze.x <= 0.0 )
+        return fogRgb;
+    float w = skyHaze.x * smoothstep( -0.06, 0.06, a.AC_LightPos.y ) * openSky;
+    [branch]
+    if ( w <= 0.001 )
+        return fogRgb;
+
+    const float3 kLuma = float3( 0.2126, 0.7152, 0.0722 );
+    float3 dir = normalize( viewVec );
+    dir = normalize( float3( dir.x, max( dir.y, 0.04 ), dir.z ) );
+    float3 sky = AC_ScatterSkyDirection( a, dir, skyHaze.y ) * 2.0;   // the 2.0 Sky.hlsl applies
+
+    // Brightness only: the dome's hue away from the sun is a grey-green that dulled the graded dusk haze. Toward
+    // the sun the haze may glow up to 2x (forward scattering); away from it it only sinks a little.
+    float brightness = clamp( dot( sky, kLuma ) * skyHaze.z, 0.95, 2.0 );
+    // The glow keeps the haze's own (graded, warm at dusk) hue, pushed a little toward its brightest channel
+    float3 glowHue = fogRgb / max( max( fogRgb.r, max( fogRgb.g, fogRgb.b ) ), 1e-4 );
+    float3 lit = fogRgb * lerp( 1.0, brightness, lerp( 0.6, 1.0, glowHue ) );
+    return lerp( fogRgb, saturate( lit ), w );
 }
 
 // Camera OUTSIDE the atmosphere shell. Differs from the above by starting the march at the ray's entry point

@@ -99,7 +99,7 @@ bool D3D12GraphicsEngine::CreateRainBuffers( UINT numParticles ) {
         for ( UINT i = 0; i < kBackBufferCount; ++i ) {
             void* mapped = nullptr;
             D3D12_RANGE noRead = { 0, 0 };
-            if ( FAILED( m_Rhi->CreateResource( DefaultUploadHeapType, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, m_RainDrawCB[i].ReleaseAndGetAddressOf() ) )
+            if ( FAILED( CreateGpuReadRing( cbDesc, m_RainDrawCB[i], GpuRing::Constants ) )
                 || FAILED( m_RainDrawCB[i]->Map( 0, &noRead, &mapped ) ) ) {
                 Logging::Wrn( "D3D12: failed to create the rain draw constant buffer." );
                 for ( UINT j = 0; j <= i; ++j ) { m_RainDrawCB[j].Reset(); m_RainDrawCBMapped[j] = nullptr; }
@@ -342,7 +342,7 @@ void D3D12GraphicsEngine::DrawRainParticles() {
     m_CmdList->SetGraphicsRootShaderResourceView( 3, m_RainBufferStatic->GetGPUVirtualAddress() );
     m_CmdList->SetGraphicsRoot32BitConstants( 4, 2, &texCb, 0 );
     m_CmdList->SetGraphicsRootConstantBufferView( 5, cbGpu + kRainShadowCbOffset );
-    m_CmdList->SetGraphicsRootConstantBufferView( 6, cbGpu + kRainInfoCbOffset );
+    m_CmdList->SetGraphicsRootConstantBufferView( 6, cbGpu + kRainInfoCbOffset );   // b4: the PS's view of RainInfoCB
 
     // No IA vertex/index buffers — the VS pulls everything from the two root SRVs above by SV_VertexID/
     // SV_InstanceID (see Shaders/D3D12/Rain.hlsl).
@@ -476,6 +476,15 @@ void D3D12GraphicsEngine::UploadWetnessConstants() {
     cb.RainTime      = Engine::GAPI->GetTimeSeconds();   // same clock D3D11 feeds AC_Time (GSky.cpp)
     cb.RainShadowMapSize = static_cast<float>( kRainShadowMapSize );
     cb.WetLightReflections = std::max( 0.0f, Engine::GAPI->GetRendererState().RendererSettings.RainWetLightReflections );
+    // The flat ambient a covered spot of an outdoor world takes, whatever the clock says: the night level
+    // (D3D12ShadowMap::Prepare halves ShadowStrength after dusk and the moon tint becomes SunColor), so a roof or a
+    // canal reads as dark as the open street at midnight and does not light up with the day. The unhalved, white-sun
+    // indoor-world value made covered spots brighter than the moonlit street around them.
+    {
+        const XMFLOAT3 tint = MoonLightInfo{}.Tint;
+        const float tintLum = ( powf( tint.x, 2.2f ) + powf( tint.y, 2.2f ) + powf( tint.z, 2.2f ) ) / 3.0f;
+        cb.IndoorAmbientStrength = Engine::GAPI->GetRendererState().RendererSettings.ShadowStrength * 0.5f * tintLum;
+    }
 
     // 0xFFFFFFFF on either index disables the effect in the shader. The rain map needs both its resources
     // AND a computed camera; the distortion texture is an optional asset (distortion2.dds).
@@ -492,12 +501,14 @@ void D3D12GraphicsEngine::UploadWetnessConstants() {
     static_assert( kWetSkyCbOffset + sizeof( WetSkyCBData ) <= 512, "shadow CB overflow" );
     const auto& set = Engine::GAPI->GetRendererState().RendererSettings;
     WetSkyCBData sky = {};
-    XMVECTOR tint = XMLoadFloat3( &set.FogColorMod );
+    GSky* gsky = Engine::GAPI->GetSky();
+    const XMFLOAT3 weatherFog = gsky ? gsky->GetGradedFogColorMod( set.FogColorMod ) : XMFLOAT3( set.FogColorMod );
+    XMVECTOR tint = XMLoadFloat3( &weatherFog );
     if ( Engine::GAPI->GetFogOverride() > 0.0f )
         tint = Engine::GAPI->GetFogColor();
     tint = XMVectorLerp( tint, XMLoadFloat3( &set.RainFogColor ), std::min( 1.0f, cb.RainFxWeight * 2.0f ) );
     XMStoreFloat3( &sky.SkyTint, tint );
-    if ( GSky* gsky = Engine::GAPI->GetSky() ) {
+    if ( gsky ) {
         sky.SunHeight = gsky->GetAtmosphereCB().AC_LightPos.y;
         const MoonLightInfo moon = gsky->GetMoonLight();
         sky.MoonDir = moon.Direction;
@@ -590,7 +601,7 @@ bool D3D12GraphicsEngine::CreateRainVobArgRings( UINT commandStride ) {
     bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
     for ( UINT i = 0; i < kBackBufferCount; ++i ) {
-        if ( FAILED( m_Rhi->CreateResource( upload.HeapType, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, m_RainVobDrawArgs[i].ReleaseAndGetAddressOf() ) ) )
+        if ( FAILED( CreateGpuReadRing( bd, m_RainVobDrawArgs[i], GpuRing::DrawArgs ) ) )
             return false;
         m_RainVobDrawArgs[i]->SetName( L"RainVobDrawArgsRing" );
         D3D12_RANGE noRead = { 0, 0 };
@@ -610,6 +621,7 @@ namespace {
         UINT startIndex = 0;
         UINT NormalIdx = 0xFFFFFFFFu, OrmIdx = 0, DiffuseIdx = 0;   // b6 MaterialCB (PSShadowClip reads Diffuse)
         bool alphaTested = true;   // false => drawn by the no-pixel-shader caster PSO (see m_CasterWorldNoAlphaPSO)
+        bool twoSided = false;     // MT_SunBlocker shell: GetWorldCasterTwoSidedPSO (no PS, no face culling)
     };
     std::vector<RainShadowDraw> g_RainShadowDraws;
     D3D12VertexBuffer* g_RainShadowVb = nullptr;
@@ -733,8 +745,8 @@ void D3D12GraphicsEngine::PrepareRainShadowmap() {
     // the map is still the sky-visibility source for the IBL and for drying surfaces, so refresh it on a budget.
     const XMFLOAT3 camNow = Engine::GAPI->GetCameraPosition();
     if ( Engine::GAPI->GetRainFXWeight() <= 0.0f ) {
-        const bool wanted = ( state.RendererSettings.SkyIblIntensity > 0.0f && !Engine::GAPI->IsIndoorWorld() )
-            || Engine::GAPI->GetSceneWetness() > 0.0f;
+        // Outdoors it also tells the flat ambient which spots are under cover (ComputeSunLightingPBR), IBL or not.
+        const bool wanted = !Engine::GAPI->IsIndoorWorld() || Engine::GAPI->GetSceneWetness() > 0.0f;
         if ( !wanted ) return;
         const float dx = camNow.x - m_OcclusionMapCenter.x, dy = camNow.y - m_OcclusionMapCenter.y, dz = camNow.z - m_OcclusionMapCenter.z;
         const bool stale = !m_RainShadowViewProjValid || ++m_OcclusionMapAge >= kOcclusionMapRefreshFrames
@@ -836,6 +848,30 @@ void D3D12GraphicsEngine::PrepareRainShadowmap() {
     g_RainShadowVb = vb;
     g_RainShadowIb = ib;
 
+    // SUN_BLOCKER shells roof over interiors that often have no ceiling of their own. Like the sun cascades, the
+    // map draws them from both sides (the front-culling casters skipped every face pointing up), so neither rain
+    // nor the sky visibility read from this map (SampleSkyVisibility) gets in under them. Every section, CPU and
+    // GPU world alike: neither caster set holds them (MT_SunBlocker is not MT_None).
+    if ( m_ShadowMap.GetWorldCasterTwoSidedPSO() ) {
+        for ( auto& [x, row] : Engine::GAPI->GetWorldSections() ) {
+            for ( auto& [y, section] : row ) {
+                for ( auto const& [meshKey, mesh] : section.WorldMeshes ) {
+                    if ( !mesh || mesh->Indices.empty() || !meshKey.Info ) continue;
+                    if ( meshKey.Info->MaterialType != MaterialInfo::MT_SunBlocker ) continue;
+                    if ( !Engine::GAPI->IsWorldMeshVisibleInFrustum( mesh, m_RainShadowFrustum ) ) continue;
+                    RainShadowDraw d;
+                    d.indexCount = static_cast<UINT>( mesh->Indices.size() );
+                    d.startIndex = mesh->BaseIndexLocation;
+                    d.OrmIdx = GetDefaultOrmSrvSlot();
+                    d.DiffuseIdx = m_BlackTexture->GetSrvSlot();
+                    d.alphaTested = false;
+                    d.twoSided = true;
+                    g_RainShadowDraws.push_back( d );
+                }
+            }
+        }
+    }
+
     // GPU world: its casters are culled into the rain view on the GPU instead.
     if ( m_GpuWorldActive ) {
         const D3D12GpuWorld::View view = { m_RainShadowViewProj, true, false };
@@ -925,6 +961,7 @@ void D3D12GraphicsEngine::RecordRainShadowmap( D3D12CmdList& cmdList ) {
         Rhi::PipelineState* boundPso = nullptr;
 
         cmdList->SetGraphicsRootSignature( m_Pipelines.World.RootSig.Get() );
+        BindWorldPull( cmdList, m_Pipelines.World.PullRootParam );
         cmdList->SetGraphicsRoot32BitConstants( 0, 16, &m_RainShadowViewProj, 0 );
 
         const D3D12_VERTEX_BUFFER_VIEW vbv = { g_RainShadowVb->GetGpuVirtualAddress(), g_RainShadowVb->GetSizeInBytes(), sizeof( ExVertexStructGPU ) };
@@ -939,7 +976,8 @@ void D3D12GraphicsEngine::RecordRainShadowmap( D3D12CmdList& cmdList ) {
             m_GpuWorld->Draw( cmdList, D3D12GpuWorld::kViewRain, true );
         }
         for ( const RainShadowDraw& d : g_RainShadowDraws ) {
-            Rhi::PipelineState* wantPso = d.alphaTested ? clipPso : noAlphaPso;
+            Rhi::PipelineState* wantPso = d.twoSided ? m_ShadowMap.GetWorldCasterTwoSidedPSO()
+                : d.alphaTested ? clipPso : noAlphaPso;
             if ( wantPso != boundPso ) {
                 cmdList->SetPipelineState( wantPso );
                 boundPso = wantPso;
@@ -973,7 +1011,7 @@ void D3D12GraphicsEngine::RecordRainShadowmap( D3D12CmdList& cmdList ) {
         // One IA bind for the pass: the VOB mega-buffers + the shadow instance ring this pass' UploadVobs
         // slot wrote into (CPU-culled, never compacted — StartInstanceLocation is absolute).
         BindVobArenaIA( cmdList, m_ShadowVobInstanceBuffer[m_FrameIndex].Get(),
-            m_ShadowInstanceSliceCapacity * kShadowInstanceRingSlots );
+            m_ShadowInstanceSliceCapacity * kShadowInstanceRingSlots, 0, &m_Pipelines.World.VobPull );
         if ( !vobNoAlphaPso ) {
             cmdList->ExecuteIndirect( m_VobIndirectCmdSig.Get(), m_RainVobDrawCount,
                 m_RainVobDrawArgs[m_FrameIndex].Get(), 0, nullptr, 0 );
@@ -1006,7 +1044,7 @@ void D3D12GraphicsEngine::RecordRainShadowmap( D3D12CmdList& cmdList ) {
         cmdList->SetGraphicsRoot32BitConstants( 0, 16, &m_RainShadowViewProj, 0 );
         cmdList->SetGraphicsRoot32BitConstants( 11, 12, &m_WindBuffer, 0 );
         const D3D12GpuScene& scene = *m_GpuScene;
-        if ( BindVobArenaIA( cmdList, scene.CasterInstances(), scene.CasterInstanceBytes(), D3D12GpuScene::kCasterInstanceStride ) ) {
+        if ( BindVobArenaIA( cmdList, scene.CasterInstances(), scene.CasterInstanceBytes(), D3D12GpuScene::kCasterInstanceStride, &m_Pipelines.World.VobPull ) ) {
             DrawGpuSceneCasters( cmdList, D3D12GpuScene::kCasterViewRain, false );
             if ( vobNoAlphaPso ) cmdList->SetPipelineState( m_ShadowMap.GetVobIndirectCasterPSO() );
             DrawGpuSceneCasters( cmdList, D3D12GpuScene::kCasterViewRain, true );

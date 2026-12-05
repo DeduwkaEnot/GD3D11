@@ -1,6 +1,8 @@
 #pragma once
 #include <D3D12MemAlloc.h>
 #include <atomic>
+#include <thread>
+#include <system_error>
 #include <deque>
 #include <mutex>
 
@@ -11,6 +13,7 @@
 #include <dxgi1_6.h>
 #include "D3D12Rhi.h"
 #include <memory>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -25,6 +28,7 @@
 
 struct RenderBucket;
 struct MeshKey;
+struct MaterialInfo;
 class D3D12LineRenderer;
 struct GothicBlendStateInfo;
 struct FrameVobUpload;
@@ -46,10 +50,25 @@ class D3D12GpuScene;
 class D3D12Ocean;
 struct GpuSceneCasterView;
 struct GpuScenePointView;
+struct Fsr1LateTargets;   // D3D12Fsr1Late.h
 class D3D12GpuWorld;
 class D3D12MeshArena;
 class D3D12RayTracing;
+class D3D12GeometryStreams;
+class D3D12VertexPullSelfTest;
+class D3D12VisPick;
+class D3D12VisOutline;
+class D3D12VisGBuffer;
+class D3D12VisResolve;
+struct D3D12VisSources;
 class D3D12HeapCheck;
+class D3D12GpuTimers;
+
+/** Classes of per-frame CPU-written, GPU-read rings, each with its own ReBAR (GPU_UPLOAD) switch so they can be
+    measured apart. Instances: VOB/shadow/particle/decal instances, lights, skinning and cull records (the
+    original UseGpuUploadRings set). Constants: root CBVs (shadow, fog, sky, water, motion, ...). Vertices: UI, FX
+    and line streams. DrawArgs: ExecuteIndirect argument rings (D3D12 only: Vulkan's CPU replay reads them back). */
+enum class GpuRing : uint8_t { Instances, Constants, Vertices, DrawArgs, Count };
 struct FrameSkelDraw;
 struct FrameAttachDraw;
 struct TransparentItem;
@@ -72,6 +91,14 @@ class D3D12GraphicsEngine : public BaseGraphicsEngine {
     friend class D3D12MeshArena;
     // The ray-traced scene builds over the arenas, the posed skinning streams and the frame's draw lists.
     friend class D3D12RayTracing;
+    // Stream table + startup self-test for vertex pulling (VERTEX_PULLING_PLAN.md).
+    friend class D3D12GeometryStreams;
+    friend class D3D12VertexPullSelfTest;
+    friend class D3D12VisPick;
+    friend class D3D12VisOutline;
+    friend class D3D12VisGBuffer;
+    friend class D3D12VisResolve;
+    friend struct D3D12VisSources;
 
 public:
     /** Compile-time array-sizing bound for every per-frame resource ring (1 current + up to 2 queued).
@@ -112,6 +139,8 @@ public:
     HANDLE GetFrameLatencyWaitableObject() const override { return m_FrameLatencyWaitableObject; }
     /** DXGI waits on the handle; Vulkan has none and waits on present ids inside the swapchain. */
     void WaitForFrameLatencyWaitable() override;
+    bool PickVisibilityBuffer( int x, int y, VisPickHit& out ) override;
+    bool SetEditorHighlight( const EditorHighlight& highlight ) override;
 
     /** Settings/ImGui-driven shader hot-reload. Only RECORDS the request (ORs into m_PendingShaderReload) —
         callable any number of times per frame (e.g. an ImGui button held/spammed, or several settings
@@ -164,7 +193,8 @@ public:
         the line renderer reaches the engine through Engine::GraphicsEngine, not an owning back-pointer.
         screenSpace=false -> world-space, ViewProj-transformed, depth-tested against the finished scene;
         screenSpace=true  -> pre-transformed xyzrhw 2D overlay, no depth. */
-    void DrawLines( const std::vector<struct LineVertex>& lines, bool screenSpace );
+    /** overlay: world space, but drawn over the scene without a depth test (editor gizmos). */
+    void DrawLines( const std::vector<struct LineVertex>& lines, bool screenSpace, bool overlay = false );
     const std::string& GetGraphicsDeviceName() override { return m_DeviceCapabilities.DeviceDescription; }
 
     bool GetHdrOutputInfo( float& maxNits, float& minNits, float& maxFullFrameNits ) const override {
@@ -196,6 +226,14 @@ public:
     }
     /** dstOffset variant, for filling one slice of a larger DEFAULT-heap buffer (the VOB arena). */
     bool UploadBufferData( Rhi::Resource* dst, UINT64 dstOffset, const void* srcData, UINT64 sizeInBytes );
+    /** Integrated GPUs (UMA): a static buffer the GPU only reads after the CPU fills it. Created in GPU_UPLOAD memory
+        when UseUmaDirectBufferWrites is on and the device is integrated, so the CPU fills it with WriteBufferDirect
+        instead of a staging copy on the copy queue; `outDirect` says which heap it got. Otherwise (and if GPU_UPLOAD
+        creation fails) a DEFAULT-heap buffer filled through UploadBufferData. Born in COMMON either way. */
+    HRESULT CreateStaticBuffer( const D3D12_RESOURCE_DESC& desc, Microsoft::WRL::ComPtr<Rhi::Resource>& out, bool& outDirect );
+    /** memcpy into a CPU-writable buffer from CreateStaticBuffer (outDirect). The range must not be read by work the
+        GPU still has in flight; a fresh buffer or a retired range qualifies. */
+    bool WriteBufferDirect( Rhi::Resource* dst, UINT64 dstOffset, const void* srcData, UINT64 sizeInBytes );
     bool InitCopyQueue();
     UINT64 GetCopyFenceValue() const { return m_CopyFenceValue; }
     void WaitForCopyFence( UINT64 fenceValue );
@@ -272,8 +310,11 @@ public:
     // Purges the VOB arena's cache of this MeshInfo* before it's freed - see BaseGraphicsEngine's doc comment.
     void OnMeshInfoDestroyed( MeshInfo* mesh ) override;
     void OnSkeletalMeshInfoDestroyed( SkeletalMeshInfo* mesh ) override;
+    void OnMeshVisualInfoDestroyed( MeshVisualInfo* visual ) override;
     void OnLoadWorld() override;
     void OnVobsReset() override;
+    void WaitForVobReaders() override { m_ShadowMap.WaitCascadeJobs(); }
+    void OnWorldMeshesChanged() override;
     void OnWorldMeshReset() override;
 void DrawVobSingle( VobInfo* vob, zCCamera& camera ) override;  // inventory item preview (GInventory), drawn straight onto the backbuffer
     void DrawVobSingle( SkeletalVobInfo* vob, zCCamera& camera ) override;  // same, for a skinned item visual
@@ -362,7 +403,7 @@ private:
     Rhi::Resource*             GetDisplayTarget() const;
     D3D12_CPU_DESCRIPTOR_HANDLE GetDisplayRtv() const;
     // World/DepthPrepass/Vob pipeline creation now lives in m_Pipelines (CreateWorld/CreateDepthPrepass/CreateVob).
-    void DrawDepthPrepass();          // lay down opaque world-mesh depth before the lit passes (Forward+ prepass)
+    void DrawDepthPrepass( bool lateWorld = false );   // opaque world-mesh depth before the lit passes; late = the GPU world's second phase
     bool CreateLightCullBuffers( INT2 size ); // per-resolution clustered light-grid UAV buffer (rebuilt on resize)
     void DispatchLightCulling();      // dispatch the clustered light cull (writes the per-cluster mask grid)
     // Vob pipeline creation now lives in m_Pipelines.CreateVob (buffers stay: CreateVobInstanceBuffers).
@@ -377,14 +418,22 @@ private:
     XRESULT DrawVobsInstanced();      // collect visible VOBs + draw each visual instanced (textured)
     // Set a lit draw's per-material bindless normal/ORM indices (b6 root consts). matRootParam = 10 (world/VOB
     // root sig) or 12 (skeletal). Call once per material change, right after binding its diffuse SRV.
-    void BindMaterialMaps( class zCTexture* tex, UINT matRootParam );
+    void BindMaterialMaps( class zCTexture* tex, UINT matRootParam, const MaterialInfo* info = nullptr );
     // Bindless variant: same b6 block plus the diffuse SRV heap slot as the third constant. Used by the
     // skeletal passes, whose root signature carries no diffuse descriptor table.
-    void BindMaterialMaps( class zCTexture* tex, UINT matRootParam, UINT diffuseSlot );
-    void ResolveMaterialMapSlots( class zCTexture* tex, UINT* outNormalOrm ) const;
+    void BindMaterialMaps( class zCTexture* tex, UINT matRootParam, UINT diffuseSlot, const MaterialInfo* info = nullptr );
+    void ResolveMaterialMapSlots( class zCTexture* tex, UINT* outNormalOrm, const MaterialInfo* info = nullptr ) const;
     bool CreateLightBuffer();         // per-frame point-light structured buffers (Forward+ MVP: brute-force)
     void BuildFrameLightBuffer();     // (re)fill this frame's light buffer from the collected visible lights
-    void BindFrameLights( UINT srvParam = 3, UINT countParam = 4, UINT gridParam = 5 );   // light SRV(t1)+count+cluster-mask(t2); (3,4,5)=world, (4,5,6)=skeletal, (5,6,7)=grass
+    void BindFrameLights( UINT srvParam = 3, UINT countParam = 4, UINT gridParam = 5 );   // light SRV(t1)+LightCB root CBV+cluster-mask(t2); (3,4,5)=world/decal, (4,5,6)=skeletal, (5,6,7)=grass
+    struct LightCBData {   // HLSL LightCB (include/LightCB.hlsl)
+        UINT LightCount, NumTilesX, LimitLightIntensity, PointShadowDynIndex, RtShadowMaskIndex;
+        float ProjA, ProjB, NearZ, FarZ;
+    };
+    static constexpr UINT kLightCbStride = 256;   // root-CBV alignment
+    static constexpr UINT kLightCbSlots = 64;     // distinct LightCB values per frame
+    bool CreateLightConstantBuffer();
+    D3D12_GPU_VIRTUAL_ADDRESS AllocLightCb( const LightCBData& cb );   // per-frame ring slot for these values
     void DrawWaterSurfaces() override; // draw water peeled out of the opaque world pass (scrolled UV, blended)
     // Skeletal (animated NPC/monster) pipeline creation now lives in m_Pipelines.CreateSkeletal (root sig + lit +
     // depth-prepass PSOs). The per-frame skeletal CB ring stays here:
@@ -448,7 +497,7 @@ private:
     // The per-frame GrassCB (b1). Built ONCE per frame and pushed identically by the prepass, the CSM caster
     // and the lit pass — every grass VS derives its swayed world position from these, so a pass that saw a
     // different G_Time would place the blade somewhere else and z-fight against the prepass' own depth.
-    struct GrassCBData { float Time; float WindStrength; float HeroAffectStrength; float PrevTime; XMFLOAT3 PlayerPosWS; float _pad1; };
+    struct GrassCBData { float Time; float WindStrength; float HeroAffectStrength; float PrevTime; XMFLOAT3 PlayerPosWS; float _pad1; };   // _pad1 = Vegetation.hlsl's G_DrawKey, set per box by the prepass
     GrassCBData MakeGrassConstants() const;
 
     // Binds every frame-constant root argument of World.RootSig (b0 ViewProj, b1 fog, the Forward+ light
@@ -557,6 +606,16 @@ private:
     // the GPU or m_Pipelines directly, so calling it any number of times in a frame (a spammed ImGui button,
     // several settings toggles) is always safe and collapses to exactly one recompile pass.
     ShaderCategory m_PendingShaderReload = ShaderCategory::None;
+    // A reload rebuilds the pipeline set as a copy on worker threads while the live one keeps rendering (see
+    // ApplyPendingShaderReload).
+    enum class ReloadStage { Idle, Building };
+    ReloadStage m_ReloadStage = ReloadStage::Idle;
+    std::unique_ptr<D3D12PipelineState> m_PendingPipelines;   // owned by the pipeline thread until m_PipelineBuildDone
+    std::thread m_PipelineBuildThread;
+    std::atomic<bool> m_PipelineBuildDone{ false };
+    bool m_PipelineBuildOk = false;
+    std::vector<std::string> m_PipelineFailedFatal, m_PipelineFailedOptional;
+    void FinishPipelineSwap();
     // Runs the coalesced request, if any: called once per frame from OnBeginFrame, at the same checkpoint
     // TriggerResize()'s pending resize is applied — after the previous frame's command list is
     // Closed+Executed+Presented (nothing is mid-recording) and before this frame's allocator Reset, so it is
@@ -597,6 +656,8 @@ private:
     HANDLE m_CopyFenceEvent = nullptr;
     std::atomic<UINT64> m_LastDirectSignal{ 0 };     // latest m_Fence value signalled on the direct queue
     std::atomic<bool>   m_CopyWaitsForDirect{ false };
+    // Fixed at Init: integrated device + GPU_UPLOAD heap + UseUmaDirectBufferWrites. See CreateStaticBuffer.
+    bool                m_UmaDirectBufferWrites = false;
     bool m_TearingSupported;
 
     /** DXGI frame-latency waitable handle (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
@@ -728,7 +789,10 @@ private:
     // The two below it belong to D3D12HeapCheck (Shaders/D3D12/include/HeapCheck.hlsl), reserved whether it runs or not.
     // Below those, the static-light far field's per-vertex buffer (Shaders/D3D12/include/FarField.hlsl).
     static constexpr UINT kFarFieldVertexSlot = 65532;
-    static constexpr UINT kReservedTopSlots = 4;
+    // Below that, the per-material map table: StructuredBuffer<uint2> by diffuse slot (Shaders/D3D12/include/MaterialMaps.hlsl).
+    static constexpr UINT kMaterialMapsSlot = 65531;
+    static constexpr UINT kReservedTopSlots = 5;
+    static constexpr UINT kMaterialMapsNone = 0xFFFFFFFFu;
     Microsoft::WRL::ComPtr<Rhi::Resource> m_MaterialFxTable;    // DEFAULT, MaterialFx::Entry[kMaxSlots]
     Microsoft::WRL::ComPtr<Rhi::Resource> m_MaterialFxUpload;   // UPLOAD, one table per frame in flight
     uint8_t* m_MaterialFxUploadPtr = nullptr;
@@ -799,6 +863,8 @@ private:
     UINT m_DefaultOrmSrvSlot = UINT_MAX;
     /** SRV heap slot of the default ORM texture for this frame's DefaultMaterialRoughness setting. */
     UINT GetDefaultOrmSrvSlot() const { return m_DefaultOrmSrvSlot; }
+    /** The default-ORM slot for a material without a map: its per-material roughness step if set, else the global one. */
+    UINT DefaultOrmSlotFor( const MaterialInfo* info ) const;
     /** Re-resolves m_DefaultOrmSrvSlot from RendererSettings.DefaultMaterialRoughness. Frame-start only. */
     void RefreshDefaultOrmSlot();
     std::unique_ptr<D3D12Texture> m_DistortionTexture;    // distortion2.dds — wet-ground normal fallback (see LoadDistortionTexture)
@@ -839,12 +905,13 @@ private:
     // b6 { normal, orm, diffuse } bindless indices (root consts @ param 10) + DrawIndexedArguments. This removes
     // the thousands of per-draw SetGraphicsRootDescriptorTable + DrawIndexedInstanced calls (the ~70%-of-pass CPU
     // cost) and the duplicate BSP walk. The UPLOAD arg ring stays in GENERIC_READ (which includes INDIRECT_ARGUMENT).
-    struct WorldDrawCommand {                       // 9 DWORDs = 36 bytes; MUST match the command signature layout
+    struct WorldDrawCommand {                       // 10 DWORDs = 40 bytes; MUST match the command signature layout
         uint32_t MatNormalIndex;
         uint32_t MatOrmIndex;
         uint32_t MatDiffuseIndex;
         float    MatNormalStrength;                 // 1.0 for a real normalmap; DEFAULT_NOISE_NORMALMAP_STRENGTH (0.10)
                                                       // when MatNormalIndex is the rain-distortion fallback (see BuildWorldDrawCommands)
+        uint32_t DrawKey;                           // b6[4] visibility-buffer draw key (VisDrawKey), 0 outside the main view
         D3D12_DRAW_INDEXED_ARGUMENTS Draw;          // IndexCountPerInstance, InstanceCount, Start*, BaseVertex, StartInstance
     };
     static constexpr UINT kMaxWorldDrawCommands = 16384;
@@ -859,6 +926,8 @@ private:
     UINT m_WorldOpaqueDrawCount = 0;
     // Set by DrawDepthPrepass once it submitted this frame's world commands; DrawWorldMesh's EQUAL run needs it.
     bool m_WorldPrepassDrawn = false;
+    // This frame's VOB, skeletal and attachment prepasses wrote the visibility buffer (D3D12VisResolve).
+    bool m_VobPrepassVis = false, m_SkelPrepassVis = false, m_AttachPrepassVis = false;
     // Coalesced mirror of the opaque prefix, appended PAST m_WorldDrawCount so the color pass' view of the
     // ring is untouched. The wrapped world index buffer is packed section-major, so a visible section's
     // opaque materials form one contiguous index run, and with no pixel shader bound their per-material b6
@@ -939,23 +1008,35 @@ private:
     void WetNormalFallback( uint32_t& slot, float& strength ) const;
     // The main view's GPU world cull, before the depth prepass.
     void CullGpuWorldMain();
+    void CullGpuWorldLate();   // two-phase: the main view's clusters not drawn early, against the Hi-Z of the early depth
 
-    struct VobDrawCommand {                          // 48 bytes; all members 4-byte, no GPUVA alignment to keep
+    struct VobDrawCommand {                          // 64 bytes; all members 4-byte, no GPUVA alignment to keep
         uint32_t MatNormalIndex;                     // @0  b6.x  (0xFFFFFFFF = no normal map)
         uint32_t MatOrmIndex;                        // @4  b6.y  (default ORM slot when no _FX)
         uint32_t MatDiffuseIndex;                    // @8  b6.z  bindless diffuse (alpha clip + albedo)
-        float    WindMinHeight;                      // @12 b4[4] per-visual bbox.min.y
-        float    WindMaxHeight;                      // @16 b4[5] per-visual bbox.max.y
-        D3D12_DRAW_INDEXED_ARGUMENTS Draw;           // @20 (20 bytes) — ends the indirect arguments at @40
+        float    MatAlpha = 1.0f;                    // @12 b6.w  Vob.hlsl's MatAlpha (read by the blended PS only)
+        uint32_t DrawKey;                            // @16 b6[4] visibility-buffer draw key (VisDrawKey)
+        float    WindMinHeight;                      // @20 b4[4] per-visual bbox.min.y
+        float    WindMaxHeight;                      // @24 b4[5] per-visual bbox.max.y
+        // The pulled VS adds these to SV_VertexID / SV_InstanceID, which exclude the draw's bases (root param 15, b10).
+        // VertexBase mirrors Draw.BaseVertexLocation. InstanceBase mirrors Draw.StartInstanceLocation, except that a
+        // GPU-culled far run sets kVobFarRunBit and names the LAST element of its visual's block (CSPatchArgs packs the
+        // far survivors backward from there, and rewriting root arguments on the GPU would escape the Vulkan CPU replay).
+        uint32_t VertexBase;                         // @28 b10.x
+        uint32_t InstanceBase;                       // @32 b10.y
+        D3D12_DRAW_INDEXED_ARGUMENTS Draw;           // @36 (20 bytes) — ends the indirect arguments at @56
         // --- Past the end of the command signature's arguments. ExecuteIndirect reads the args packed from
         // offset 0 and only requires ByteStride to COVER them, so trailing fields are free per-command payload
         // for our own compute passes. VisualIndex tells CSPatchArgs which per-visual surviving-instance count
         // to write into Draw.InstanceCount; 0xFFFFFFFF = "leave the CPU's count alone" (not GPU-culled).
-        uint32_t VisualIndex;                        // @40
+        uint32_t VisualIndex;                        // @56
         // Which of the visual's two compacted instance runs this command draws; CSPatchArgs picks the
         // matching count + StartInstanceLocation from it.
-        uint32_t LodBucket;                          // @44
+        uint32_t LodBucket;                          // @60
     };
+    static constexpr uint32_t kVobFarRunBit = 0x80000000u;   // VobVertexPull.hlsl kVobFarRun
+    // Instance buffers a VS reads through a root SRV (the pulled VOB draws) after a GPU write: the IA read states plus NON_PIXEL_SHADER_RESOURCE.
+    static constexpr D3D12_RESOURCE_STATES kVobInstanceRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
     static constexpr uint32_t kLodBucketNear = 0;
     static constexpr uint32_t kLodBucketFar  = 1;
@@ -964,7 +1045,7 @@ private:
     // bump would multiply across 3 cascades x kBackBufferCount rings and cost real 32-bit address space.
     static constexpr UINT kMaxVobDrawCommands       = 16384;  // main view: visuals x materials x sub-meshes
     static constexpr UINT kMaxShadowVobDrawCommands = 8192;   // per shadow cascade; overflow logs + drops
-    Microsoft::WRL::ComPtr<Rhi::CommandSignature> m_VobIndirectCmdSig;        // b6(3) + b4[4..5](2) + DrawIndexed
+    Microsoft::WRL::ComPtr<Rhi::CommandSignature> m_VobIndirectCmdSig;        // b6(5) + b4[4..5](2) + b10(2) + DrawIndexed
     // Every static VOB sub-mesh in one DEFAULT-heap VB/IB pair — see D3D12VobArena.h. Filled from OnAddVob
     // (which fires per vob during world load, so the world is resident before the first frame) and flushed
     // once per frame at the top of UploadFrameVobInstances.
@@ -975,13 +1056,41 @@ private:
     // World mesh culled per view on the GPU (D3D12GpuWorld.cpp); decided once per frame in OnStartWorldRendering.
     std::unique_ptr<D3D12GpuWorld> m_GpuWorld;
     bool m_GpuWorldActive = false;
+    bool m_GpuWorldTwoPhase = false;   // this frame's main view culls early + late (CULLING_PLAN.md stage 1)
+    bool m_GpuWorldCones = false;      // ...and drops back-facing clusters (stage 2)
     // Skinned bodies (ExSkelVertexStruct) and node attachments (ExVertexStruct), requested by
     // PrepareFrameSkeletals and flushed right after the main view's prepare. See D3D12MeshArena.h.
     std::unique_ptr<D3D12MeshArena> m_SkelArena;
     std::unique_ptr<D3D12MeshArena> m_AttachArena;
     // Inline ray tracing (water reflections, shadow mask); null without ray queries or when neither shader built.
     std::unique_ptr<D3D12RayTracing> m_RayTracing;
+    std::unique_ptr<D3D12GeometryStreams> m_GeometryStreams;       // bindless raw SRVs of every vertex resource
+    std::unique_ptr<D3D12VertexPullSelfTest> m_VertexPullSelfTest; // one-shot SV_VertexID/InstanceID base check
+    std::unique_ptr<D3D12VisGBuffer> m_VisGBuffer;   // normals and velocity from the visibility buffer (D3D12VisGBuffer.cpp)
+    std::unique_ptr<D3D12VisPick> m_VisPick;   // editor picking from the visibility buffer (D3D12VisPick.cpp)
+    std::unique_ptr<D3D12VisOutline> m_VisOutline;   // the editor's selection outline (D3D12VisOutline.cpp)
+    std::unique_ptr<D3D12VisResolve> m_VisResolve;   // opaque world shaded from the visibility buffer (D3D12VisResolve.cpp)
+    // [Debug] VertexPulling A/B: latched once per frame in OnStartWorldRendering (after the stream table refresh); every
+    // world and VOB pass of the frame reads these, so prepass and lit pass always agree and the two never mix.
+    // m_WorldVbSlot = the world VB's heap index = the stream table's base.
+    bool m_VertexPullWorld = false;
+    UINT m_WorldVbSlot = UINT_MAX;
+    // World tessellation latch (OnStartWorldRendering): main-view world prepass + lit opaque pass use the patch PSOs.
+    bool m_WorldTessActive = false;
+    Rhi::PipelineState* WorldTessPick( Rhi::PipelineState* flat, Rhi::PipelineState* tess ) const { return m_WorldTessActive && tess ? tess : flat; }
+    Rhi::PipelineState* PullPick( Rhi::PipelineState* ia, Rhi::PipelineState* pulled ) const { return m_VertexPullWorld && pulled ? pulled : ia; }
+    /** Sets b9 { world VB heap index, no VOB info } of the root signature's `rootParam`; no-op while the frame is on the IA path. */
+    void BindWorldPull( D3D12CmdList& cmdList, UINT rootParam ) const;
+    /** Sets the stream-table base (b11 of the Skeletal/GhostSkeletal root signatures) at `rootParam`; no-op while the frame is on the IA path. */
+    void BindSkelPull( D3D12CmdList& cmdList, UINT rootParam ) const;
+    /** Binds one grass box's mesh VB (slot 0) and 64 B matrix stream (slot 1): as the IA vertex buffers, or (`pulled`) as the t7/t8 root SRVs at `rootParam`/+1 (offset 0). */
+    void BindGrassBuffers( D3D12CmdList& cmdList, bool pulled, UINT rootParam, const D3D12_VERTEX_BUFFER_VIEW& mesh, const D3D12_VERTEX_BUFFER_VIEW& instances ) const;
+    /** The pulled VOB draw bind: b9 { stream base, instance stride | VB stream offset << 16 } and `instances` as the t6 root SRV (buffer start). */
+    void BindVobPull( D3D12CmdList& cmdList, const D3D12PipelineState::VobPullRoots& pull, Rhi::Resource* instances, UINT instanceStride,
+        bool attachArena ) const;
     std::unique_ptr<D3D12HeapCheck> m_HeapCheck;   // -GPUHEAPCHECK only
+    std::unique_ptr<D3D12GpuTimers> m_GpuTimers;   // -GPUTIMERS only (D3D12)
+    UINT m_GpuFrameZone = UINT_MAX;
     // This frame's ray-traced point shadows, decided before the light buffer is built
     bool m_RtPointShadowsActive = false;
     // Shadow-mask SRV the lit opaque passes read (UINT_MAX outside them); see BindFrameLights
@@ -1004,12 +1113,15 @@ private:
     // Re-uploads the arena ranges of animated static VOBs (.MMS morph meshes) from their own vertex buffers.
     // Runs right after DispatchMorphFold, which is what produces this frame's deformed vertices.
     void RefreshDynamicVobArena();
-    /** The one IA bind every instanced-VOB ExecuteIndirect needs: the mega-buffers on slot 0 / the index
+    /** The one bind every instanced-VOB ExecuteIndirect needs: the mega-buffers on slot 0 / the index
         stream, and `instances` (the per-instance VobInstanceInfo stream this pass draws from — the raw
         upload ring for the shadow/rain passes, the GPU-compacted buffer for a culled main view) on slot 1.
-        Returns false when the arena holds nothing, in which case the caller must not submit: its commands
-        would index a buffer that doesn't exist. instanceStride 0 = VobInstanceStride(). */
-    bool BindVobArenaIA( D3D12CmdList& cmdList, Rhi::Resource* instances, UINT instanceBytes, UINT instanceStride = 0 );
+        While the frame is vertex-pulled (m_VertexPullWorld) the vertex slots are not bound; `pull` (the root signature's
+        VobPullRoots) then gets the b9 stream info and `instances` as a root SRV at its start, which is what the
+        commands' element indices address. Returns false when the arena holds nothing, in which case the caller must
+        not submit: its commands would index a buffer that doesn't exist. instanceStride 0 = VobInstanceStride(). */
+    bool BindVobArenaIA( D3D12CmdList& cmdList, Rhi::Resource* instances, UINT instanceBytes, UINT instanceStride = 0,
+        const D3D12PipelineState::VobPullRoots* pull = nullptr );
     Microsoft::WRL::ComPtr<Rhi::Resource> m_VobDrawArgs[kBackBufferMax];   // main-view (prepass+color share it)
     uint8_t* m_VobDrawArgsPtr[kBackBufferMax] = {};
     UINT m_VobDrawCount = 0;                          // commands built this frame (shared by both main-view VOB passes)
@@ -1076,19 +1188,21 @@ private:
     // (Base/StartIndex in the draw) and per-vob data in the skeletal ring (t3, located by SkelInstanceRow) or
     // the VOB instance ring (StartInstanceLocation). That keeps both signatures DGC-able on Vulkan.
     // Argument order follows the root parameter order (D3D12 requires it increasing): b10 is param 2, b6 param 11.
-    struct SkeletalDrawCommand {                     // 36 bytes
-        uint32_t InstanceRow;                        // @0  b10   SkeletalInstanceGPU row in the skeletal ring
-        uint32_t MatNormalIndex;                     // @4  b6.x  (0xFFFFFFFF = no normal map)
-        uint32_t MatOrmIndex;                        // @8  b6.y  (default ORM slot when no _FX)
-        uint32_t MatDiffuseIndex;                    // @12 b6.z  bindless diffuse (alpha clip + albedo)
-        D3D12_DRAW_INDEXED_ARGUMENTS Draw;           // @16 (20 bytes)
+    struct SkeletalDrawCommand {                     // 44 bytes
+        uint32_t InstanceRow;                        // @0  b10.x SkeletalInstanceGPU row in the skeletal ring
+        uint32_t VertexBase;                         // @4  b10.y first posed vertex (== Draw.BaseVertexLocation); the pulled VS adds it to SV_VertexID
+        uint32_t DrawKey;                            // @8  b10.z visibility-buffer draw key (VisDrawKey)
+        uint32_t MatNormalIndex;                     // @12 b6.x  (0xFFFFFFFF = no normal map)
+        uint32_t MatOrmIndex;                        // @16 b6.y  (default ORM slot when no _FX)
+        uint32_t MatDiffuseIndex;                    // @20 b6.z  bindless diffuse (alpha clip + albedo)
+        D3D12_DRAW_INDEXED_ARGUMENTS Draw;           // @24 (20 bytes)
     };
     // Both are per-frame-in-flight UPLOAD rings, so keep the caps tight — the 32-bit address space is the
     // binding constraint, not the command count. A crowd of NPCs is ~100 vobs x a handful of materials x
     // sub-meshes; overflow logs once and drops the tail (same contract as the VOB/world rings).
     static constexpr UINT kMaxSkeletalDrawCommands = 4096;   // base skinned meshes (visual x material x sub-mesh)
     static constexpr UINT kMaxAttachDrawCommands   = 4096;   // node attachments (weapons/heads/held items)
-    Microsoft::WRL::ComPtr<Rhi::CommandSignature> m_SkeletalIndirectCmdSig;  // b10(1) + b6(3) + DrawIndexed
+    Microsoft::WRL::ComPtr<Rhi::CommandSignature> m_SkeletalIndirectCmdSig;  // b10(3) + b6(3) + DrawIndexed
     Microsoft::WRL::ComPtr<Rhi::Resource> m_SkeletalDrawArgs[kBackBufferMax];
     uint8_t* m_SkeletalDrawArgsPtr[kBackBufferMax] = {};
     UINT m_SkeletalDrawCount = 0;                    // commands built this frame (prepass + color share them)
@@ -1100,9 +1214,10 @@ private:
     UINT m_AttachOpaqueDrawCount = 0;                // alpha-test partition — see m_WorldOpaqueDrawCount
     unsigned int m_SkeletalDrawnTriangles = 0;       // triangles in this frame's skeletal+attachment command set (stats)
     bool m_SkeletalDrawArgsOverflowLogged = false;
-    /** Binds the posed skinned streams (slots 0/1), the skeletal arena's indices and the skeletal ring at root
-        parameter `skelDataParam`. False (and nothing bound) when there is nothing to draw from yet. */
-    bool BindSkinnedGeometry( D3D12CmdList& cmdList, UINT skelDataParam );
+    /** Binds the skeletal arena's indices and the skeletal ring at root parameter `skelDataParam`, plus the posed skinned
+        streams on slots 0/1 on the IA path. While the frame is vertex-pulled the streams come from the stream table instead:
+        `pullParam` (the root signature's b11 stream-base constant) is set. False (and nothing bound) when there is nothing to draw from yet. */
+    bool BindSkinnedGeometry( D3D12CmdList& cmdList, UINT skelDataParam, UINT pullParam = UINT_MAX );
 
     // ---- Compute skinning (D3D12Skinning.cpp, Shaders/D3D12/SkinVertices.hlsl) ----------------------------------
     // PrepareFrameSkeletals reserves each prepared sub-mesh a range of the two posed streams (ReserveSkinned,
@@ -1125,11 +1240,14 @@ private:
     uint32_t ReserveSkinned( const SkeletalMeshVisualInfo* visual, uint32_t instanceRow, uint32_t& count );
     void DispatchSkinning();     // after the frame's last PrepareFrameSkeletals, before the depth prepass
     D3D12_VERTEX_BUFFER_VIEW SkinnedPosUvView() const;
-    /** Binds the attachment arena on slot 0/the index stream and the whole VOB instance ring on slot 1. */
-    bool BindAttachArenaIA( D3D12CmdList& cmdList );
+    /** Resting state of the two posed streams: vertex input, and a VS reading them through the stream table. */
+    static constexpr D3D12_RESOURCE_STATES kSkinnedRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    /** Binds the attachment arena on slot 0/the index stream and the whole VOB instance ring on slot 1 (BindVobArenaIA's `pull` rules). */
+    bool BindAttachArenaIA( D3D12CmdList& cmdList, const D3D12PipelineState::VobPullRoots* pull = nullptr );
     /** Direct draws on m_CmdList (ghosts, item previews): bind one mesh out of its arena, requesting it on
         first sight. False until a flush has uploaded it; on true, `draw` holds the mesh's draw arguments. */
-    bool BindSkinnedMesh( const SkeletalMeshInfo* mesh, D3D12_DRAW_INDEXED_ARGUMENTS& draw );
+    /** `pulled`: the VS reads the arena vertices itself (b10.y = draw.BaseVertexLocation), so no vertex buffer is bound. */
+    bool BindSkinnedMesh( const SkeletalMeshInfo* mesh, D3D12_DRAW_INDEXED_ARGUMENTS& draw, bool pulled = false );
     bool BindAttachmentMesh( const MeshInfo* mesh, D3D12_DRAW_INDEXED_ARGUMENTS& draw );
     bool CreateSkeletalIndirectSignature();
     bool CreateSkeletalIndirect();                   // command signature + both per-frame arg rings (once, at init)
@@ -1295,9 +1413,13 @@ private:
     // already recorded instead of idling until Present.
     // `after` lists execute in the same call, right behind m_CmdList.
     void SubmitRecordedCommandsAndReopen( Rhi::CommandList* const* after = nullptr, UINT afterCount = 0 );
-    // Persistently-mapped ring the GPU reads several times per frame: GPU_UPLOAD when UseGpuUploadRings is on and
-    // supported, else UPLOAD. The CPU may only write it, in whole sequential memcpys; never read it back.
-    HRESULT CreateGpuReadRing( const D3D12_RESOURCE_DESC& desc, Microsoft::WRL::ComPtr<Rhi::Resource>& out );
+    // Persistently-mapped per-frame ring the GPU reads: GPU_UPLOAD (VRAM through ReBAR) when the setting for its
+    // class is on and the device has the heap, else UPLOAD (system memory). The CPU may only write it; never read
+    // it back (write-combined, and over PCIe on a discrete GPU). Born in GENERIC_READ. See GpuRing.
+    HRESULT CreateGpuReadRing( const D3D12_RESOURCE_DESC& desc, Microsoft::WRL::ComPtr<Rhi::Resource>& out,
+        GpuRing ring = GpuRing::Instances );
+    // The heap CreateGpuReadRing would try first for `ring` (GPU_UPLOAD or UPLOAD).
+    D3D12_HEAP_TYPE GpuReadRingHeap( GpuRing ring ) const;
     // True once the GPU finished every earlier frame, i.e. what this frame submitted is all it has left.
     bool GpuCaughtUp() const;
     // Submits the scene so far when the GPU would otherwise run dry, then restores the scene RT/viewport.
@@ -1377,11 +1499,9 @@ private:
     // downsample (i>0) results; up[i] holds the tent-upsampled composite of down[i] + the lower mip. Both chains
     // stay permanently in UNORDERED_ACCESS between dispatches (all work happens within one frame's command list,
     // no cross-frame RESOURCE-STATE to track — unlike m_SceneColor, which is also read by the next frame's UI).
-    // The descriptor HEAP CONTENT for the upsample pass's variable "t0" slot is a different story (see below):
-    // that one genuinely needs double-buffering, because CPU descriptor-heap writes are not synchronized to GPU
-    // instruction execution — with kBackBufferCount=2 the CPU can be recording/submitting frame N's Bloom pass
-    // (overwriting the shared heap slot) before the GPU has actually executed frame N-1's identical dispatch that
-    // reads the SAME slot, corrupting frame N-1's sample with frame N's (wrong-resolution/wrong-resource) source.
+    // Every bloom descriptor (including the upsample pass's "t0" source slot) is written ONCE in
+    // CreateBloomResources and never per frame: CPU descriptor-heap writes are not synchronized to GPU execution,
+    // so rewriting a slot an earlier, still-in-flight frame reads is a race. RenderBloom writes no descriptors.
     static constexpr int kBloomMaxMips = 6;
     static constexpr int kBloomMinMipSize = 8;
     int m_BloomMipCount = 0;
@@ -1391,12 +1511,10 @@ private:
     UINT m_BloomDownSrvSlot[kBloomMaxMips] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };   // down[i]'s canonical SRV (downsample-chain reads + upsample t1)
     UINT m_BloomDownUavSlot[kBloomMaxMips] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };
     UINT m_BloomUpUavSlot[kBloomMaxMips] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };     // up[i] UAV (i = 0..mipCount-2)
-    UINT m_BloomUpSrvSlot[kBloomMaxMips] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };     // up[i] canonical SRV, written after producing it; read by the next (i-1) upsample step and by the composite pass (i==0)
-    // Per-level upsample SRV table: 2 CONTIGUOUS heap slots (t0=variable source, t1=down[i], fixed at creation).
-    // t0 is rewritten every frame right before its dispatch (the source differs per level — down[last] for the
-    // innermost level, up[i+1] otherwise); t1 is a static copy of down[i]'s SRV, written once at creation.
-    // Indexed [m_FrameIndex][level] — double-buffered so frame N's t0 rewrite can never race frame N-1's
-    // still-in-flight GPU read of the same slot (see the comment block above this section).
+    UINT m_BloomUpSrvSlot[kBloomMaxMips] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };     // up[i] canonical SRV, written at creation; read by the next (i-1) upsample step and by the composite pass (i==0)
+    // Per-level upsample SRV table: 2 CONTIGUOUS heap slots (t0=source, t1=down[i]), both written once at
+    // creation. The source differs per level (down[last] for the innermost level, up[i+1] otherwise) but never
+    // per frame. Indexed [m_FrameIndex][level]; the per-frame copies are identical now that nothing is rewritten.
     UINT m_BloomUpSrvPairSlot[kBackBufferMax][kBloomMaxMips] = {
         { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX },
         { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX },
@@ -1425,6 +1543,11 @@ private:
     // Registers its passes onto the caller's SHARED per-frame D3D12RenderGraph — see D3D12DoF.cpp's file
     // header / D3D12RenderDepthOfField's declaration above for why.
     void RenderSMAA( class D3D12RenderGraph& graph );
+    // The three SMAA passes over a `size` image. begin/end bracket them: begin (at execute time) names the source SRV
+    // and destination, end restores the source. Display chain = the display-res steps; FSR 1 late = render-res pair.
+    struct DisplayChainStep;
+    void AddSmaaPasses( class D3D12RenderGraph& graph, INT2 size, std::function<DisplayChainStep( D3D12CmdList& )> begin,
+        std::function<void( D3D12CmdList& )> end );
 
     // --- The post-tonemap DISPLAY CHAIN -------------------------------------------------------------------
     // SMAA, sharpen and the underwater FX each read the finished display image and write it back, which a
@@ -1602,10 +1725,12 @@ private:
     //                      per-object velocity (static world via camera reprojection, VOBs via the instance
     //                      stream's prevWorld, skeletals via a second skinning pass through the previous bone
     //                      pose); FillCameraVelocity then replaces whatever sentinel is left.
-    //   m_NormalBuffer   — RG16F octahedral world-space shading normal, the XeGTAO input (see RenderGTAO /
-    //                      LoadNormal). Untouched by the fill pass: a pixel with no prepass coverage has no
-    //                      meaningful normal, so it keeps the kGBufferNormalSentinel clear and AO treats it as
-    //                      "no geometry" rather than integrating against an invented orientation.
+    //   m_NormalBuffer   — RG16F octahedral world-space shading normal (RG8 SNORM without Accurate Normals), the
+    //                      XeGTAO/SSGI input (see RenderGTAO / LoadNormal). Untouched by the fill pass: a pixel
+    //                      with no prepass coverage has no meaningful normal, so it keeps the kGBufferNormalSentinel
+    //                      clear and AO treats it as "no geometry" rather than integrating against an invented
+    //                      orientation. With the visibility buffer on, the prepass writes the IDs in its place and
+    //                      D3D12VisGBuffer rebuilds it right after the prepass.
     Microsoft::WRL::ComPtr<Rhi::Resource>      m_VelocityBuffer;
     Microsoft::WRL::ComPtr<Rhi::Resource>      m_NormalBuffer;
     D3D12_CPU_DESCRIPTOR_HANDLE m_VelocityRtv = {};   // RTV heap slot kBackBufferMax+4
@@ -1613,8 +1738,15 @@ private:
     UINT m_VelocitySrvSlot = UINT_MAX;    // SRV for the debug overlay + future TAA/FSR3 consumers
     UINT m_VelocityUavSlot = UINT_MAX;    // UAV the FillCameraVelocity compute pass writes through (bindless)
     UINT m_NormalSrvSlot = UINT_MAX;      // SRV for the debug overlay + future XeGTAO
+    // Visibility buffer (kVisBufferFormat), the prepass' third target while m_Pipelines.VisBuffer; rests like m_NormalBuffer.
+    Microsoft::WRL::ComPtr<Rhi::Resource>      m_VisBuffer;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_VisBufferRtv = {};  // RTV heap slot kBackBufferMax+11
+    UINT m_VisBufferSrvSlot = UINT_MAX;
+    UINT m_NormalUavSlot = UINT_MAX;   // with the visibility buffer: D3D12VisGBuffer writes m_NormalBuffer through it
+    bool VisBufferActive() const { return m_VisBuffer && MotionGBufferActive(); }
     bool m_MotionResourcesReady = false;  // false disables the whole feature (prepass falls back to depth-only)
     bool m_VelocityInPixelState = false;  // tracks RT vs shader-read rest state
+    bool m_VisBufferReadable = false;     // m_VisBuffer: shader-read from EndMotionGBuffer to the next BeginMotionGBuffer
     // The combined shader-read state m_VelocityBuffer rests in once FillCameraVelocity has run — the debug
     // overlay reads it from a pixel shader, TAA and FSR3 from compute. Named because FSR3 has to narrow it to
     // the plain NON_PIXEL state for the duration of its dispatch and put it back (see D3D12Fsr.cpp).
@@ -1677,6 +1809,11 @@ private:
     Microsoft::WRL::ComPtr<Rhi::Resource>      m_TaaHistory[2];
     UINT m_TaaHistorySrvSlot[2] = { UINT_MAX, UINT_MAX };
     UINT m_TaaHistoryUavSlot[2] = { UINT_MAX, UINT_MAX };
+    // The history is always RGBA16F (weight in alpha, full-precision accumulation). With a compressed R11G11B10 scene
+    // colour the resolve also writes its RGB here (scene-colour format, UAV) and this is what gets copied over the scene
+    // colour; otherwise the history itself is. Rests in UNORDERED_ACCESS.
+    Microsoft::WRL::ComPtr<Rhi::Resource>      m_TaaSceneOut;
+    UINT m_TaaSceneOutUavSlot = UINT_MAX;
     UINT m_TaaHistoryIndex = 0;
     // TAA needs the PREVIOUS frame's depth for its disocclusion test — nothing else in the frame keeps one, so
     // this is a private snapshot taken at the end of RenderTAA.
@@ -1734,6 +1871,18 @@ private:
     bool m_FsrInitFailed = false;       // don't retry m_FsrFailedKind every frame; cleared by ReleaseFsr
     int  m_FsrFailedKind = 0;
     bool m_FsrDispatchFailureLogged = false;
+    // FSR 1 in AMD's order (D3D12, SDR output): tonemap + SMAA at render res, EASU/RCAS on the LDR image, then the display
+    // chain. m_Fsr1LateCtx = the FSR 1 context was built for it (LDR BGRA output) and m_Fsr1LateTargets exist instead of
+    // m_FsrOutput; m_Fsr1LateFrame = this frame's graph takes that path (SMAA must then skip the display chain).
+    bool m_Fsr1LateCtx = false;
+    bool m_Fsr1LateFrame = false;
+    std::unique_ptr<Fsr1LateTargets> m_Fsr1LateTargets;
+    UINT m_Fsr1LateSrvSlot[2] = { UINT_MAX, UINT_MAX };           // kept across re-creations (slots are never freed)
+    bool Fsr1LateEligible() const;                                // D3D12, SDR output, display chain ready, BGRA8 typed UAV
+    bool CreateFsr1LateTargets();                                 // render-res LDR pair + display-res UAV output
+    void ReleaseFsr1Late();                                       // requires an idle GPU
+    bool UseFsr1Late() const;                                     // this frame runs the late order
+    void RecordFsr1Late( class D3D12RenderGraph& graph );         // adds the passes that replace FSR + resolve + SMAA
 
     int  WantedFsrKind() const;                                   // E_Upscaler the settings ask for; DEFAULT = none
     void ApplyPendingUpscalerChange();                            // OnBeginFrame: idles + drops a context of another kind
@@ -1819,6 +1968,7 @@ private:
         XMFLOAT3 Zenith = {}; XMFLOAT3 Horizon = {}; XMFLOAT3 Ground = {};
         XMFLOAT3 SunDir = {}; XMFLOAT3 SunColor = {}; float SunIntensity = 0.0f;
         float Overcast = 0.0f;
+        float SkyCoupling = 0.0f;   // GSky::GetSkyCoupling: the dome keeps driving the hue into dusk
         XMFLOAT3 AtmoLightPos = {}; XMFLOAT3 AtmoWavelength = {};   // only compared while Atmosphere is set
         bool Indoor = false;
         bool Atmosphere = false;   // the scattering dome drives the upper hemisphere
@@ -1992,6 +2142,58 @@ private:
     // This frame's opaque scene copy for the transparent passes, or 0xFFFFFFFF (logged once) if not captured.
     UINT GetOpaqueSceneSrvIndex();
 
+    // ---- Screen-space GI (D3D12SSGI.cpp, Shaders/D3D12/SSGI.hlsl) -------------------------------------------
+    // Half-res one-bounce diffuse GI traced against the prepass depth/normals, lit by m_SsrPrevColor. The lit
+    // passes read m_SsgiOutput through the shadow CB's SSGI block (kSsgiCbOffset).
+    enum ESsgiTexture { SSGI_TRACE, SSGI_HISTORY0, SSGI_HISTORY1, SSGI_OUTPUT, SSGI_TEXTURE_COUNT };
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_SsgiTextures[SSGI_TEXTURE_COUNT];
+    UINT m_SsgiSrvSlots[SSGI_TEXTURE_COUNT] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };
+    UINT m_SsgiUavSlots[SSGI_TEXTURE_COUNT] = { UINT_MAX, UINT_MAX, UINT_MAX, UINT_MAX };
+    INT2 m_SsgiSize = INT2( 0, 0 );
+    bool m_SsgiResourcesReady = false;
+    bool m_SsgiHistoryValid = false;
+    UINT m_SsgiHistoryIndex = 0;        // which history texture this frame writes
+    UINT m_SsgiFrame = 0;               // counts RenderSSGI calls; drives the ray rotation
+    UINT m_SsgiLastRenderedFrame = 0;   // m_SsgiFrame of the last traced frame, to drop stale history
+    UINT m_ActiveSsgiSrvSlot = UINT_MAX;   // what the lit passes read this frame (UINT_MAX = GI off)
+    bool CreateSsgiResources( INT2 renderSize );
+    bool IsSsgiEnabled() const;
+    void RenderSSGI();                  // after RenderSSAO; publishes the SSGI CB block every frame
+    void UploadSsgiConstants();
+
+    // ---- Probe-volume GI (D3D12DDGI.cpp, Shaders/D3D12/DDGI.hlsl) ---------------------------------------------
+    // A camera-centred box of probes traced against the ray-traced scene; the lit passes read the atlases
+    // through the shadow CB's DDGI block (kDdgiCbOffset). Atlases ping-pong: [parity][kind].
+    enum EDdgiAtlas { DDGI_IRRADIANCE, DDGI_DISTANCE, DDGI_ATLAS_COUNT };
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_DdgiAtlas[2][DDGI_ATLAS_COUNT];
+    UINT m_DdgiSrvSlots[2][DDGI_ATLAS_COUNT] = { { UINT_MAX, UINT_MAX }, { UINT_MAX, UINT_MAX } };
+    UINT m_DdgiUavSlots[2][DDGI_ATLAS_COUNT] = { { UINT_MAX, UINT_MAX }, { UINT_MAX, UINT_MAX } };
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_DdgiRayBuffer;   // uint2 per ray, rests in UNORDERED_ACCESS
+    UINT m_DdgiRayUavSlot = UINT_MAX;
+    int m_DdgiQuality = -1;             // quality the resources were made for, -1 = none
+    int m_DdgiCounts[3] = {};
+    UINT m_DdgiRays = 0;
+    UINT m_DdgiIrrAtlasSize[2] = {}, m_DdgiDistAtlasSize[2] = {};
+    UINT m_DdgiCurrent = 0;             // parity holding the newest atlases
+    bool m_DdgiHistoryValid = false;
+    int m_DdgiOrigin[3] = {};           // probe-grid min corner of the newest atlases
+    float m_DdgiHistorySpacing = 0.0f;
+    bool m_DdgiPublished = false;       // the lit passes read the atlases this frame
+    bool EnsureDdgiResources( int quality );
+    bool IsDdgiEnabled() const;
+    float DdgiSceneRadius() const;      // VOB reach the probes need from the ray-traced scene, 0 = off
+    void RenderDDGI();                  // after TraceRtShadows; publishes the DDGI CB block every frame
+    void UploadDdgiConstants();
+    void ResetDdgiHistory() { m_DdgiHistoryValid = false; }
+    // The probes' own light list: every registered light that reaches the box, not just the visible ones, so a
+    // torch behind the camera keeps bouncing. Moving lights (spells, carried torches) first, then nearest.
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_DdgiLightBuffer[kBackBufferMax];   // GPULight[kDdgiMaxLights]
+    uint8_t* m_DdgiLightPtr[kBackBufferMax] = {};
+    UINT GatherDdgiLights( const DirectX::XMFLOAT3& center, float halfDiagonal );
+    // Glowing spell effects as lights (GothicAPI::GetFrameEffectLights), kept from the particle pass for the
+    // next frame's light buffer and probes: the particles are collected after both are built.
+    std::vector<EffectLightInfo> m_EffectLights;
+
     // Transparent-pass self-fog + gamma-space add (include/TransparencyFog.hlsl). Permanent heap CBVs over the
     // three blocks of each m_FogCB[i]; the passes get m_TransparencyFrameIndex (UINT_MAX = feature off).
     UINT m_FogHeightfogCbvSlot[kBackBufferMax] = {};
@@ -2134,7 +2336,8 @@ private:
     struct WetnessCBData {
         XMFLOAT4X4 RainViewProj;
         float SceneWetness; float RainFxWeight; float RainTime; UINT RainShadowIndex;
-        UINT  DistortionIndex; float RainShadowMapSize; float WetLightReflections; float _pad1;
+        UINT  DistortionIndex; float RainShadowMapSize; float WetLightReflections;
+        float IndoorAmbientStrength;   // flat ambient under cover (ComputeSunLightingPBR): the moonlit night level
     };
     // Also written by UploadWetnessConstants, after the sky-IBL block: the height-fog tint wet ground reflects,
     // AC_LightPos.y, and the world-space moon direction + above-horizon fade (Wetness.hlsl ApplyWetCoat).
@@ -2164,8 +2367,82 @@ private:
         UINT  Enabled;
         float _pad;
     };
-    static constexpr UINT kShadowCbSize = 768;
-    static_assert( kFarFieldCbOffset + sizeof( FarFieldCBData ) <= kShadowCbSize, "FarFieldCBData ends the shadow CB" );
+    // Screen-space GI block, written by UploadSsgiConstants; mirrors the SSGI fields of include/ShadowCB.hlsl
+    static constexpr UINT kSsgiCbOffset = kFarFieldCbOffset + sizeof( FarFieldCBData );
+    struct SsgiCBData {
+        UINT  Index;       // half-res GI SRV slot + 1, 0 = off
+        float Intensity;
+        float HalfResX;
+        float HalfResY;
+        float ProjA;       // view depth = ProjB / ( device depth - ProjA ), for the depth-aware upsample
+        float ProjB;
+        float Saturation;  // GILookSettings
+        float FogGlow;     // GILookSettings, read with the DDGI block (fog lit by the probes)
+    };
+    // Probe-volume GI block, written by UploadDdgiConstants; mirrors the DDGI fields of include/ShadowCB.hlsl
+    static constexpr UINT kDdgiCbOffset = kSsgiCbOffset + sizeof( SsgiCBData );
+    struct DdgiCBData {
+        int   Origin[3];        // probe-grid min corner
+        UINT  IrradianceIndex;  // SRV slot + 1, 0 = off
+        int   Counts[3];
+        UINT  DistanceIndex;    // SRV slot + 1
+        float Spacing;
+        float Intensity;
+        float MaxDarkening;     // GILookSettings::Contrast
+        float Saturation;
+        float IrrInvSize[2];
+        float DistInvSize[2];
+    };
+    // World tessellation block (b11 WorldTessCB, root CBV at 256-aligned offset); mirrors Shaders/D3D12/include/WorldTess.hlsl
+    static constexpr UINT kWorldTessCbOffset = 768;
+    struct WorldTessCBData {
+        float CamPos[3];
+        float MaxFactor;
+        float UnitsPerPx;
+        float Range;
+        float Strength;
+        float FadeStart;
+        float DispScale;         // HeightMapDepth while tessellating, else 0
+        float HeightDepth;       // HeightMapDepth, world units peak-to-peak
+        float HeightShadowSteps; // HeightMapShadowSteps
+        float HeightShading;     // HeightMapShading as 0/1
+        float HeightRange;       // HeightMapRange, world units
+        float PomSteps;          // HeightMapPomSteps
+        float PomFlags;          // float of a bitmask: bit0 = HeightMapPom && HeightMapShading, bit1 = HeightMapSilhouettes
+        float TessActive;        // 1 while the world is tessellated
+    };
+    static_assert( sizeof( WorldTessCBData ) == 64, "WorldTessCBData mirrors WorldTessCB" );
+    static constexpr UINT kShadowCbSize = 1024;
+    static_assert( kFarFieldCbOffset + sizeof( FarFieldCBData ) <= kWorldTessCbOffset, "FarFieldCBData ends before the tessellation block" );
+    static_assert( kSsgiCbOffset + sizeof( SsgiCBData ) <= kWorldTessCbOffset, "SsgiCBData ends before the tessellation block" );
+    static_assert( kDdgiCbOffset == 560 && sizeof( DdgiCBData ) == 64, "DdgiCBData mirrors the DDGI block of ShadowCB.hlsl" );
+    static_assert( kDdgiCbOffset + sizeof( DdgiCBData ) <= kWorldTessCbOffset, "DdgiCBData ends before the tessellation block" );
+    static_assert( kWorldTessCbOffset % 256 == 0 && kWorldTessCbOffset + sizeof( WorldTessCBData ) <= kShadowCbSize, "WorldTessCBData ends the shadow CB" );
+    /** Every world frame once the camera is final: the camera/factor block (b11) the HS/DS and the lit world PS read. */
+    void UploadWorldTessConstants();
+    /** Edit-rate: re-uploads the per-mesh override table (WorldTessOverrides) as geometry stream WorldTessParams; empty table releases it. */
+    void UpdateWorldTessTable();
+    /** Per frame while height shading or tessellation is on: height SRV slot per diffuse slot into m_MaterialMaps. */
+    void UpdateMaterialMaps();
+    /** At most once per frame, when dirty: re-uploads m_MaterialMaps to the kMaterialMapsSlot buffer. */
+    void UploadMaterialMaps();
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_WorldTessTable;
+    uint32_t m_WorldTessTableVersion = UINT32_MAX;
+    uint32_t m_MaterialMapsTexVersion = UINT32_MAX;   // overrides version the unique-texture list was built for
+    std::vector<zCMaterial*> m_WorldTessUniqueTex;   // unique world materials; textures are read from them per frame
+    std::vector<uint32_t> m_WorldTessUniqueHeight;   // resolved height SRV slot per unique texture (kMaterialMapsNone = none)
+    std::vector<uint32_t> m_WorldTessMeshTex;        // mesh -> index into m_WorldTessUniqueTex (UINT32_MAX = no texture)
+    bool m_HeightPomState = false;                   // HeightMapPom && HeightMapShading as last seen
+    /** Bumped when the POM setting combo or any world height slot changes; D3D12GpuWorld re-resolves its materials on a change. */
+    uint32_t m_HeightPartitionEpoch = 0;
+    uint32_t m_MaterialInfoEpochSeen = 0;            // g_MaterialInfoEpoch as last applied (per-material roughness edits)
+    std::vector<XMFLOAT4> m_WorldTessScratch;    // copy of GetGpuTable() with .w filled, reused
+    // uint2 per diffuse SRV slot (.x height slot, .y reserved), guarded by m_SrvHeapMutex: FreeSrvSlot resets entries off-thread
+    std::vector<uint32_t> m_MaterialMaps;
+    std::vector<uint32_t> m_MaterialMapsScratch;  // snapshot taken for the upload
+    std::vector<std::pair<UINT, uint32_t>> m_MaterialMapsPending;   // (diffuse slot, height slot) resolved outside the lock
+    bool m_MaterialMapsDirty = false;
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_MaterialMapsBuffer;
     /** Every frame with the light buffer: the bake's vertex buffer (heap slot kFarFieldVertexSlot) and CB block. */
     void UpdateFarField();
     Microsoft::WRL::ComPtr<Rhi::Resource> m_FarFieldVertexBuffer;
@@ -2232,6 +2509,10 @@ private:
     uint8_t* m_LightBufferPtr[kBackBufferMax] = {};
     UINT m_LightBufferCapacity = 0;                               // max lights per frame
     UINT m_FrameLightCount = 0;                                   // lights written this frame
+    Microsoft::WRL::ComPtr<Rhi::Resource> m_LightCB[kBackBufferMax];   // LightCB ring (kLightCbSlots x 256 B), persistently mapped UPLOAD
+    uint8_t* m_LightCBMapped[kBackBufferMax] = {};
+    UINT m_LightCbUsed[kBackBufferMax] = {};
+    LightCBData m_LightCbLast[kBackBufferMax] = {};               // CPU copy of the last slot (never read the UPLOAD heap)
     bool m_LightOverflowLogged = false;
 
     // Water (transparent world surfaces). Own root sig = the world layout + b2 = { time, alpha } (VS

@@ -88,7 +88,7 @@ bool D3D12GraphicsEngine::CreateFogConstantBuffers() {
         "AtmosphereConstantBuffer must fit in the second 256-byte block of the fog CB" );
 
     for ( UINT i = 0; i < kBackBufferCount; ++i ) {
-        if ( FAILED( m_Rhi->CreateResource( uploadAlloc.HeapType, &cbDesc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, m_FogCB[i].ReleaseAndGetAddressOf() ) ) ) {
+        if ( FAILED( CreateGpuReadRing( cbDesc, m_FogCB[i], GpuRing::Constants ) ) ) {
             Logging::Wrn( "D3D12: failed to create the height-fog constant buffer." );
             return false;
         }
@@ -273,9 +273,13 @@ void D3D12GraphicsEngine::RenderFogAndGodRays( D3D12RenderGraph& graph ) {
                 zoomConsts->Density = settings.GodRayDensity;
                 zoomConsts->Center[0] = sunPosition.x / 2.0f + 0.5f;
                 zoomConsts->Center[1] = sunPosition.y / -2.0f + 0.5f;
-                zoomConsts->ColorMod[0] = settings.GodRayColorMod.x;
-                zoomConsts->ColorMod[1] = settings.GodRayColorMod.y;
-                zoomConsts->ColorMod[2] = settings.GodRayColorMod.z;
+                // Shafts carry the sun's time-of-day colour (warm at dawn and dusk)
+                const XMFLOAT3 rayColor = Engine::GAPI->GetSky()
+                    ? Engine::GAPI->GetSky()->GradeSunColor( XMFLOAT3( settings.GodRayColorMod.x, settings.GodRayColorMod.y, settings.GodRayColorMod.z ) )
+                    : XMFLOAT3( settings.GodRayColorMod.x, settings.GodRayColorMod.y, settings.GodRayColorMod.z );
+                zoomConsts->ColorMod[0] = rayColor.x;
+                zoomConsts->ColorMod[1] = rayColor.y;
+                zoomConsts->ColorMod[2] = rayColor.z;
 
                 // Fade the rays out as the sun leaves the screen, so they don't pop at the viewport edge.
                 if ( std::abs( zoomConsts->Center[0] - 0.5f ) > 0.5f )
@@ -397,7 +401,9 @@ void D3D12GraphicsEngine::RenderFogAndGodRays( D3D12RenderGraph& graph ) {
         cb.HF_HeightFalloff = settings.FogHeightFalloff;
 
         float height = settings.FogHeight;
-        XMVECTOR color = XMLoadFloat3( &settings.FogColorMod );
+        GSky* weatherSky = Engine::GAPI->GetSky();
+        const XMFLOAT3 weatherFog = weatherSky ? weatherSky->GetGradedFogColorMod( settings.FogColorMod ) : XMFLOAT3( settings.FogColorMod );
+        XMVECTOR color = XMLoadFloat3( &weatherFog );
 
         const float fnear = 15000.0f;
         const float ffar = 60000.0f;
@@ -440,7 +446,27 @@ void D3D12GraphicsEngine::RenderFogAndGodRays( D3D12RenderGraph& graph ) {
         XMStoreFloat3( &fogColorMod, XMVectorLerpV( color, XMLoadFloat3( &settings.RainFogColor ),
             XMVectorReplicate( std::min( 1.0f, rain * 2.0f ) ) ) );
         cb.HF_FogColorMod = fogColorMod;
-        cb.HF_GlobalDensity = Toolbox::lerp( cb.HF_GlobalDensity, settings.RainFogDensity, rain * fogDensityFactorRain );
+        // Low-sun glow in the haze around the sun; a fog zone brings its own colour, so it fades out there
+        if ( weatherSky ) {
+            const XMFLOAT3 glow = weatherSky->GetTimeOfDayGrade().SunGlow;
+            const float keep = 1.0f - std::clamp( Engine::GAPI->GetFogOverride(), 0.0f, 1.0f );
+            cb.HF_SunGlow = float4( glow.x * keep, glow.y * keep, glow.z * keep, 0.0f );
+            // Night haze under open sky; a configured day kind's night window tints it (covered haze keeps its own)
+            const XMFLOAT3 night = weatherSky->GradeNightColor( XMFLOAT3( 0.12f, 0.18f, 0.27f ) );
+            cb.HF_NightFog = float4( night.x, night.y, night.z, 1.0f );
+            // Sky-coupled haze: the dome modulates it by view direction. A fog zone and rain bring their own colour.
+            const float couple = weatherSky->GetSkyCoupling();
+            const XMFLOAT3 mean = weatherSky->GetSkyHorizonColor();
+            if ( couple > 0.0f && std::min( { mean.x, mean.y, mean.z } ) > 1e-5f ) {
+                const float atmoG = weatherSky->GetAtmosphereCB().AC_g;
+                cb.HF_SkyHaze = float4( couple * keep * ( 1.0f - std::min( 1.0f, Engine::GAPI->GetRainFXWeight() * 2.0f ) ),
+                    std::copysign( std::min( std::fabs( atmoG ), GSky::kHazeMieG ), atmoG ), 1.0f / weatherSky->GetSkyHorizonLuma(), 0.0f );
+                const auto& tod = weatherSky->GetTimeOfDayGrade();
+                cb.HF_Glaze = float4( tod.GlazeLift, tod.GlazeGain, tod.GlazeFloorStart, tod.GlazeFloor );
+            }
+        }
+        cb.HF_GlobalDensity = Toolbox::lerp( cb.HF_GlobalDensity, settings.RainFogDensity,
+            std::max( rain, weatherSky ? weatherSky->GetWeatherFogDensityWeight() : 0.0f ) * fogDensityFactorRain );
 
         memcpy( m_FogCBMapped[m_FrameIndex], &cb, sizeof( cb ) );
 
@@ -477,6 +503,7 @@ void D3D12GraphicsEngine::RenderFogAndGodRays( D3D12RenderGraph& graph ) {
             cmdList.SetGraphicsRootConstantBufferView( 0, m_FogCBGpu[m_FrameIndex] );                            // b0 height fog
             cmdList.SetGraphicsRootConstantBufferView( 1, m_FogCBGpu[m_FrameIndex] + kFogAtmosphereCbOffset );   // b1 atmosphere
             cmdList.SetGraphicsRoot32BitConstants( 2, 4, &consts, 0 );
+            cmdList.SetGraphicsRootConstantBufferView( 3, m_ShadowCBGpu[m_FrameIndex] );                         // b3 DDGI block
             cmdList.DrawInstanced( 3, 1, 0, 0 );
 
             // The depth stays readable for the low-cloud composite; the scene color stays bound as the RTV.
