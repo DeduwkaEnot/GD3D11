@@ -36,7 +36,6 @@
 namespace {
     // Keep Forward+ resources at t8-t15 and place custom textures in a separate range.
     constexpr UINT CUSTOM_MATERIAL_TEXTURE_SLOT = 32;
-    constexpr size_t CUSTOM_MATERIAL_TEXTURE_COUNT = 10;
 
     std::string NormalizeCustomIncludePath( std::string_view path ) {
         std::string normalized = NormalizeCustomMaterialName( path );
@@ -569,7 +568,7 @@ XRESULT D3D11ShaderManager::DeleteShaders() {
     m_CustomPShaders.clear();
     m_CustomMaterials.clear();
     m_CustomTextureCache.clear();
-    m_CustomTexturesBound = false;
+    m_CustomTextureBoundCount = 0;
 
     return XR_SUCCESS;
 }
@@ -714,11 +713,11 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
 
     D3D11GraphicsEngineBase* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
     if ( !material ) {
-        if ( m_CustomTexturesBound && engine ) {
-            ID3D11ShaderResourceView* empty[CUSTOM_MATERIAL_TEXTURE_COUNT] = {};
+        if ( m_CustomTextureBoundCount > 0 && engine ) {
+            std::vector<ID3D11ShaderResourceView*> empty( m_CustomTextureBoundCount, nullptr );
             engine->GetContext()->PSSetShaderResources( CUSTOM_MATERIAL_TEXTURE_SLOT,
-                static_cast<UINT>( std::size( empty ) ), empty );
-            m_CustomTexturesBound = false;
+                static_cast<UINT>( std::size( empty ) ), empty.data() );
+            m_CustomTextureBoundCount = 0;
         }
         return changed;
     }
@@ -737,14 +736,14 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
     ID3D11SamplerState* defaultSampler = engine->GetDefaultSamplerState();
     engine->GetContext()->PSSetSamplers( 0, 1, &defaultSampler );
 
-    ID3D11ShaderResourceView* resources[CUSTOM_MATERIAL_TEXTURE_COUNT] = {};
+    std::vector<ID3D11ShaderResourceView*> resources( material->textures.size(), nullptr );
     for ( size_t i = 0; i < material->textures.size(); ++i ) {
         if ( material->textures[i] )
             resources[i] = material->textures[i]->GetShaderResourceView().Get();
     }
+    m_CustomTextureBoundCount = resources.size();
     engine->GetContext()->PSSetShaderResources( CUSTOM_MATERIAL_TEXTURE_SLOT,
-        static_cast<UINT>( std::size( resources ) ), resources );
-    m_CustomTexturesBound = true;
+        static_cast<UINT>( std::size( resources ) ), resources.data() );
 
     const auto& parameters = material->definition.pixelShaderParameters;
     const float emptyParameters[4] = {};
@@ -769,13 +768,13 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         }
     }
 
-    if ( m_CustomTexturesBound && Engine::GraphicsEngine ) {
+    if ( m_CustomTextureBoundCount > 0 && Engine::GraphicsEngine ) {
         auto* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
-        ID3D11ShaderResourceView* empty[CUSTOM_MATERIAL_TEXTURE_COUNT] = {};
+        std::vector<ID3D11ShaderResourceView*> emptyVec( m_CustomTextureBoundCount, nullptr );
         engine->GetContext()->PSSetShaderResources( CUSTOM_MATERIAL_TEXTURE_SLOT,
-            static_cast<UINT>( std::size( empty ) ), empty );
+            static_cast<UINT>( emptyVec.size() ), emptyVec.data() );
+        m_CustomTextureBoundCount = 0;
     }
-    m_CustomTexturesBound = false;
     m_CustomMaterials.clear();
     m_CustomVShaders.clear();
     m_CustomPShaders.clear();

@@ -111,5 +111,5 @@ private:
     std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11VShader>>> m_CustomVShaders;
     std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11PShader>>> m_CustomPShaders;
     std::unordered_map<std::string, std::shared_ptr<D3D11Texture>> m_CustomTextureCache;
-    bool m_CustomTexturesBound = false;
+    size_t m_CustomTextureBoundCount = 0;
 };
