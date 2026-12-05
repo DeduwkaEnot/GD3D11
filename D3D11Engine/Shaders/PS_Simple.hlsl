@@ -35,13 +35,8 @@ struct PS_INPUT
 	float4 vDiffuse			: TEXCOORD2;
 	float3 vNormalVS		: TEXCOORD4;
 	float3 vViewPosition	: TEXCOORD5;
-#if CUSTOM_MATERIAL_SHADER
-	float4 vCurrClipPos     : TEXCOORD10;
-	float4 vPrevClipPos     : TEXCOORD11;
-#else
 	float4 vCurrClipPos     : TEXCOORD6;
 	float4 vPrevClipPos     : TEXCOORD7;
-#endif
 	float4 vTangent			: TEXCOORD3;  // present so the signature matches the VS_Ex family (unused here)
 	float4 vPosition		: SV_POSITION;
 #if CUSTOM_MATERIAL_SHADER

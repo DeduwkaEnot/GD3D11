@@ -9122,23 +9122,23 @@ bool D3D11GraphicsEngine::BindClusteredLightingToPixelShader() {
         nullptr,
         nullptr,
     };
-    GetContext()->PSSetShaderResources( 22, 4, lightSRVs );
-    // Overlay tier at t28, core tier at t29; either may be null - a light only ever carries the half of
+    GetContext()->PSSetShaderResources( 8, 4, lightSRVs );
+    // Overlay tier at t14, core tier at t15; either may be null - a light only ever carries the half of
     // its ShadowCubeIndex whose array exists.
     ID3D11ShaderResourceView* dynCubeSRV = tiledDeferred->IsDynShadowArrayCreated()
         ? tiledDeferred->GetShadowDynCubeArraySRV() : nullptr;
-    GetContext()->PSSetShaderResources( 28, 1, &dynCubeSRV );
+    GetContext()->PSSetShaderResources( 14, 1, &dynCubeSRV );
     ID3D11ShaderResourceView* staticCubeSRV = tiledDeferred->IsStaticShadowArrayCreated()
         ? tiledDeferred->GetShadowStaticCubeArraySRV() : nullptr;
-    GetContext()->PSSetShaderResources( 29, 1, &staticCubeSRV );
+    GetContext()->PSSetShaderResources( 15, 1, &staticCubeSRV );
     return true;
 }
 
 void D3D11GraphicsEngine::UnbindClusteredLightingFromPixelShader() {
     GetContext()->PSSetShaderResources( 3, 1, s_nullSRVs );
     GetContext()->PSSetShaderResources( 6, 1, s_nullSRVs );
-    GetContext()->PSSetShaderResources( 22, 4, s_nullSRVs );
-    GetContext()->PSSetShaderResources( 28, 2, s_nullSRVs ); // dynamic + static-only shadow cubes
+    GetContext()->PSSetShaderResources( 8, 4, s_nullSRVs );
+    GetContext()->PSSetShaderResources( 14, 2, s_nullSRVs ); // dynamic + static-only shadow cubes
 }
 
 /** One run of quad marks (blood, spell ground marks). Replaces the old DrawQuadMarks/DrawMQuadMarks

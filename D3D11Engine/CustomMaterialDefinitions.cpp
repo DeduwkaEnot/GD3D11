@@ -161,7 +161,7 @@ namespace {
                     return Fail( "duplicate material name '" + definition.name + "'" );
                 if ( definition.pixelShader.empty() ) return Fail( "material '" + definition.name + "' is missing 'ps'" );
                 if ( definition.textures.size() > 10 )
-                    return Fail( "material '" + definition.name + "' uses more than 10 custom textures (slots t10-t19)" );
+                    return Fail( "material '" + definition.name + "' uses more than 10 custom textures (slots t32-t41)" );
                 if ( definition.pixelShaderParameters.size() > 16384 )
                     return Fail( "material '" + definition.name + "' has too many pixel-shader parameters" );
                 definitions.emplace_back( std::move( definition ) );

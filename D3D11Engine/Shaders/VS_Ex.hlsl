@@ -17,10 +17,10 @@
 #endif
 #ifndef CUSTOM_VS_OUTPUT
 #define CUSTOM_VS_OUTPUT \
-	float3 vWorldPosition : TEXCOORD6; \
-	float3 vNormal : TEXCOORD7; \
-	float3 vLocalPosition : TEXCOORD8; \
-	float3 vNormalLocal : TEXCOORD9;
+	float3 vWorldPosition : TEXCOORD13; \
+	float3 vNormal : TEXCOORD14; \
+	float3 vLocalPosition : TEXCOORD15; \
+	float3 vNormalLocal : TEXCOORD16;
 #endif
 #ifndef CUSTOM_VS
 #define CUSTOM_VS \
@@ -61,20 +61,14 @@ struct VS_OUTPUT
 	float4 vDiffuse			: TEXCOORD2;
 	float3 vNormalVS		: TEXCOORD4;
 	float3 vViewPosition	: TEXCOORD5;
-#if CUSTOM_MATERIAL_SHADER
-	float4 vCurrClipPos     : TEXCOORD10;
-	float4 vPrevClipPos     : TEXCOORD11;
-#else
 	float4 vCurrClipPos     : TEXCOORD6;
 	float4 vPrevClipPos     : TEXCOORD7;
-#endif
 	float4 vTangent			: TEXCOORD3;   // no precomputed tangent here -> zero (PS falls back to ddx/ddy)
 	float4 vPosition		: SV_POSITION;
+	float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
+
 #if CUSTOM_MATERIAL_SHADER
 	CUSTOM_VS_OUTPUT
-	float4 vFarField		: TEXCOORD12;
-#else
-	float4 vFarField		: TEXCOORD8;   // static-light far field, after SV_POSITION so other PSs keep their registers
 #endif
 };
 
