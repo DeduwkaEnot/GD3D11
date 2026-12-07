@@ -781,7 +781,7 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
     const float emptyParameters[4] = {};
     activePS->UpdateBuffer( 10, parameters.empty() ? emptyParameters : parameters.data(),
         parameters.empty() ? sizeof( emptyParameters ) : parameters.size() * sizeof( float ) );
-    const float autoParameters[4] = { static_cast<float>( Engine::GAPI->GetTimeSeconds() ), 0, 0, 0 };
+    const float autoParameters[4] = { static_cast<float>( Engine::GAPI->GetStableTimeSec() ), 0, 0, 0 };
     activePS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
     activeVS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
     return changed;
