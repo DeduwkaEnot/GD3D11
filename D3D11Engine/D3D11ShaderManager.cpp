@@ -585,18 +585,7 @@ bool D3D11ShaderManager::GetBasePShaderID( const std::shared_ptr<D3D11PShader>& 
 }
 
 std::shared_ptr<D3D11VShader> D3D11ShaderManager::GetCustomVShader( const std::string& includeFile, VShaderID baseID ) {
-    std::string resolvedIncludeFile = includeFile;
-    if ( !includeFile.empty() ) {
-        const std::string gameName = Engine::GAPI->GetGameName();
-        if ( gameName != "Original" ) {
-            const std::filesystem::path modPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
-                "system" / "GD3D11" / "shaders" / gameName / includeFile;
-            std::error_code ec;
-            if ( std::filesystem::exists( modPath, ec ) && !ec )
-                resolvedIncludeFile = gameName + "\\" + includeFile;
-        }
-    }
-    const std::string key = NormalizeCustomIncludePath( resolvedIncludeFile );
+    const std::string key = NormalizeCustomIncludePath( includeFile );
     auto& variants = m_CustomVShaders[key];
     const size_t index = static_cast<size_t>( baseID );
     auto [it, inserted] = variants.try_emplace( index, nullptr );
@@ -610,7 +599,6 @@ std::shared_ptr<D3D11VShader> D3D11ShaderManager::GetCustomVShader( const std::s
     ShaderInfo custom = *base;
     custom.name = "Custom_" + ( includeFile.empty() ? std::string( "Default" ) : std::filesystem::path( includeFile ).filename().string() ) + "_" + base->name;
     custom.customIncludeFile = includeFile;
-    custom.customIncludeFile = resolvedIncludeFile;
     custom.shaderMakros.push_back( { "CUSTOM_MATERIAL_SHADER", "1" } );
     if ( !includeFile.empty() ) custom.shaderMakros.push_back( { "CUSTOM_VERTEX_SHADER_INCLUDE", "1" } );
     std::vector<D3D_SHADER_MACRO> macros = custom.shaderMakros;
@@ -627,18 +615,7 @@ std::shared_ptr<D3D11VShader> D3D11ShaderManager::GetCustomVShader( const std::s
 }
 
 std::shared_ptr<D3D11PShader> D3D11ShaderManager::GetCustomPShader( const std::string& includeFile, PShaderID baseID ) {
-    std::string resolvedIncludeFile = includeFile;
-    if ( !includeFile.empty() ) {
-        const std::string gameName = Engine::GAPI->GetGameName();
-        if ( gameName != "Original" ) {
-            const std::filesystem::path modPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
-                "system" / "GD3D11" / "shaders" / gameName / includeFile;
-            std::error_code ec;
-            if ( std::filesystem::exists( modPath, ec ) && !ec )
-                resolvedIncludeFile = gameName + "\\" + includeFile;
-        }
-    }
-    const std::string key = NormalizeCustomIncludePath( resolvedIncludeFile );
+    const std::string key = NormalizeCustomIncludePath( includeFile );
     auto& variants = m_CustomPShaders[key];
     const size_t index = static_cast<size_t>( baseID );
     auto [it, inserted] = variants.try_emplace( index, nullptr );
@@ -653,7 +630,6 @@ std::shared_ptr<D3D11PShader> D3D11ShaderManager::GetCustomPShader( const std::s
     ShaderInfo custom = *base;
     custom.name = "Custom_" + std::filesystem::path( includeFile ).filename().string() + "_" + base->name;
     custom.customIncludeFile = includeFile;
-    custom.customIncludeFile = resolvedIncludeFile;
     custom.shaderMakros.push_back( { "CUSTOM_MATERIAL_SHADER", "1" } );
     std::vector<D3D_SHADER_MACRO> macros = custom.shaderMakros;
     if ( custom.macroBuilder ) custom.macroBuilder( macros );
@@ -675,16 +651,8 @@ void D3D11ShaderManager::LoadCustomMaterialTextures( CustomMaterialRuntime& mate
 
     const std::filesystem::path textureRoot = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
         "system" / "GD3D11" / "textures" / "CustomMaterials";
-    const std::string gameName = Engine::GAPI->GetGameName();
-    std::filesystem::path resolvedTextureRoot = textureRoot;
-    if ( gameName != "Original" ) {
-        const std::filesystem::path modTextureRoot = textureRoot / gameName;
-        std::error_code ec;
-        if ( std::filesystem::exists( modTextureRoot, ec ) && !ec )
-            resolvedTextureRoot = modTextureRoot;
-    }
     for ( const std::string& textureName : material.definition.textures ) {
-        const std::filesystem::path path = ( resolvedTextureRoot / textureName ).lexically_normal();
+        const std::filesystem::path path = ( textureRoot / textureName ).lexically_normal();
         const std::string cacheKey = NormalizeCustomIncludePath( path.string() );
         auto cached = m_CustomTextureCache.find( cacheKey );
         if ( cached != m_CustomTextureCache.end() ) {
@@ -788,16 +756,8 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
 }
 
 void D3D11ShaderManager::ReloadCustomMaterials() {
-    const std::string gameName = Engine::GAPI->GetGameName();
-    std::filesystem::path configPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
+    const std::filesystem::path configPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
         "system" / "GD3D11" / "shaders" / "CustomMaterials.json";
-    if ( gameName != "Original" ) {
-        const std::filesystem::path modPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
-            "system" / "GD3D11" / "shaders" / gameName / "CustomMaterials.json";
-        std::error_code ec;
-        if ( std::filesystem::exists( modPath, ec ) && !ec )
-            configPath = modPath;
-    }
     std::error_code ec;
     std::vector<CustomMaterialDefinition> definitions;
     if ( std::filesystem::exists( configPath, ec ) && !ec ) {
