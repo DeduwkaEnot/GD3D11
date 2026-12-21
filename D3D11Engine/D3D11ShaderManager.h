@@ -6,6 +6,8 @@
 #include "D3D11GShader.h"
 #include "D3D11CShader.h"
 #include "CustomMaterialDefinitions.h"
+#include "DE_SceneMaterial.h"
+#include <shared_mutex>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -63,6 +65,9 @@ public:
     bool ApplyCustomMaterial( std::string_view materialName, VShaderID baseVS, PShaderID basePS,
         std::shared_ptr<D3D11VShader>& activeVS, std::shared_ptr<D3D11PShader>& activePS );
     void ReloadCustomMaterials();
+    std::shared_ptr<const DE_SceneMaterial> DE_FindSceneMaterial( std::string_view name ) const;
+    void DE_BindCustomResources( CustomMaterialRuntime* material, PShaderID basePS,
+        const std::shared_ptr<D3D11PShader>& activePS, const std::shared_ptr<D3D11VShader>& activeVS = {} );
 
 private:
     // Uncached compile; outDeps, when non-null, receives every #include resolved.
@@ -107,6 +112,9 @@ private:
     /** ShaderRegistry::ComputeSourceTreeStamp, taken once per LoadShaders pass */
     uint64_t m_SourceTreeStamp = 0;
 
+    // Extraction workers only acquire handles. Contents are read and replaced on the render thread.
+    mutable std::shared_mutex DE_SceneLock;
+    std::unordered_map<std::string, std::shared_ptr<DE_SceneMaterial>> DE_SceneSlots;
     std::unordered_map<std::string, CustomMaterialRuntime> m_CustomMaterials;
     std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11VShader>>> m_CustomVShaders;
     std::unordered_map<std::string, std::unordered_map<size_t, std::shared_ptr<D3D11PShader>>> m_CustomPShaders;

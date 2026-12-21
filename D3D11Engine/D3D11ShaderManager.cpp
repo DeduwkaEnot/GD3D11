@@ -711,6 +711,12 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
         changed = true;
     }
 
+    DE_BindCustomResources( material, basePS, activePS, activeVS );
+    return changed;
+}
+
+void D3D11ShaderManager::DE_BindCustomResources( CustomMaterialRuntime* material, PShaderID basePS,
+    const std::shared_ptr<D3D11PShader>& activePS, const std::shared_ptr<D3D11VShader>& activeVS ) {
     D3D11GraphicsEngineBase* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
     if ( !material ) {
         if ( m_CustomTextureBoundCount > 0 && engine ) {
@@ -719,7 +725,7 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
                 static_cast<UINT>( std::size( empty ) ), empty.data() );
             m_CustomTextureBoundCount = 0;
         }
-        return changed;
+        return;
     }
 
     LoadCustomMaterialTextures( *material );
@@ -741,7 +747,9 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
         if ( material->textures[i] )
             resources[i] = material->textures[i]->GetShaderResourceView().Get();
     }
+    const size_t previousCount = m_CustomTextureBoundCount;
     m_CustomTextureBoundCount = resources.size();
+    if ( resources.size() < previousCount ) resources.resize( previousCount, nullptr );
     engine->GetContext()->PSSetShaderResources( CUSTOM_MATERIAL_TEXTURE_SLOT,
         static_cast<UINT>( std::size( resources ) ), resources.data() );
 
@@ -751,8 +759,14 @@ bool D3D11ShaderManager::ApplyCustomMaterial( std::string_view materialName, VSh
         parameters.empty() ? sizeof( emptyParameters ) : parameters.size() * sizeof( float ) );
     const float autoParameters[4] = { static_cast<float>( Engine::GAPI->GetStableTimeSec() ), 0, 0, 0 };
     activePS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
-    activeVS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
-    return changed;
+    if ( activeVS ) activeVS->UpdateBuffer( 11, autoParameters, sizeof( autoParameters ) );
+}
+
+std::shared_ptr<const DE_SceneMaterial> D3D11ShaderManager::DE_FindSceneMaterial( std::string_view name ) const {
+    std::shared_lock lock( DE_SceneLock );
+    if ( DE_SceneSlots.empty() ) return nullptr;
+    const auto it = DE_SceneSlots.find( NormalizeCustomMaterialName( name ) );
+    return it == DE_SceneSlots.end() ? nullptr : it->second;
 }
 
 void D3D11ShaderManager::ReloadCustomMaterials() {
@@ -768,26 +782,53 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         }
     }
 
-    if ( m_CustomTextureBoundCount > 0 && Engine::GraphicsEngine ) {
-        auto* engine = reinterpret_cast<D3D11GraphicsEngineBase*>( Engine::GraphicsEngine );
-        std::vector<ID3D11ShaderResourceView*> emptyVec( m_CustomTextureBoundCount, nullptr );
-        engine->GetContext()->PSSetShaderResources( CUSTOM_MATERIAL_TEXTURE_SLOT,
-            static_cast<UINT>( emptyVec.size() ), emptyVec.data() );
-        m_CustomTextureBoundCount = 0;
+    // DE: compile the requested PS_Simple variants before changing any live bindings.
+    // Keep the previous shaders and material slots intact on a bad hot reload.
+    decltype( m_CustomPShaders ) previousShaders;
+    previousShaders.swap( m_CustomPShaders );
+    std::unordered_map<std::string, DE_SceneMaterial> scenes;
+    for ( auto& definition : definitions ) {
+        if ( !definition.DE_Scene ) continue;
+        auto ps = GetCustomPShader( definition.pixelShader, PShaderID::PS_Simple_FF );
+        const uint8_t inputs = ps ? DE_SceneMaterial::Reflect( *ps ) : 0;
+        if ( !inputs ) {
+            Logging::Wrn( "Scene material '{}' needs a valid PS with DE_SceneColor (t30) or DE_SceneDepth (t31). Keeping active materials.", definition.name );
+            m_CustomPShaders.swap( previousShaders );
+            return;
+        }
+        // Pad the last b10 register so a shorter parameter list cannot inherit old values.
+        auto& params = definition.pixelShaderParameters;
+        params.resize( (params.size() + 3) & ~size_t{3}, 0.0f );
+        auto runtime = std::make_shared<CustomMaterialRuntime>();
+        runtime->definition = std::move( definition );
+        const auto key = NormalizeCustomMaterialName( runtime->definition.name );
+        scenes.emplace( key, DE_SceneMaterial{ std::move( ps ), inputs, std::move( runtime ) } );
     }
+
+    DE_BindCustomResources( nullptr, PShaderID::PS_Simple_FF, {} );
     m_CustomMaterials.clear();
     m_CustomVShaders.clear();
-    m_CustomPShaders.clear();
     m_CustomTextureCache.clear();
-
-    for ( CustomMaterialDefinition& definition : definitions ) {
+    for ( auto& definition : definitions ) {
+        if ( definition.DE_Scene ) continue;
         const std::string key = NormalizeCustomMaterialName( definition.name );
         CustomMaterialRuntime runtime;
         runtime.definition = std::move( definition );
         m_CustomMaterials.emplace( key, std::move( runtime ) );
     }
-    if ( !m_CustomMaterials.empty() )
-        Logging::Inf( "Loaded {} custom material definitions.", m_CustomMaterials.size() );
+    {
+        std::unique_lock lock( DE_SceneLock );
+        for ( auto& [key, slot] : DE_SceneSlots ) {
+            if ( !scenes.contains( key ) ) *slot = {};
+        }
+        for ( auto& [key, material] : scenes ) {
+            auto& slot = DE_SceneSlots[key];
+            if ( !slot ) slot = std::make_shared<DE_SceneMaterial>();
+            *slot = std::move( material );
+        }
+    }
+    if ( !definitions.empty() )
+        Logging::Inf( "Loaded {} custom material definitions ({} scene).", definitions.size(), scenes.size() );
 }
 
 void D3D11ShaderManager::UpdateShaderInfo( ShaderInfo& shader ) {

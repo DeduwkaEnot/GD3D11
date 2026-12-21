@@ -346,7 +346,6 @@ void D3D11ForwardPlusRenderer::AddGeometryPasses(
             Engine::GAPI->DrawWorldMeshNaive();
             engine.SetViewport( ViewportInfo( 0, 0, engine.GetResolution() ) );
 
-            engine.StoreVobPreviousTransforms();
 
             // --- Unbind light SRVs, shadow mask and AO mask ---
             context->PSSetShaderResources( 3, 1, s_nullSRVs );

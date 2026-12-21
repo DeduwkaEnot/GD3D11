@@ -160,6 +160,8 @@ namespace {
                 if ( !names.insert( NormalizeCustomMaterialName( definition.name ) ).second )
                     return Fail( "duplicate material name '" + definition.name + "'" );
                 if ( definition.pixelShader.empty() ) return Fail( "material '" + definition.name + "' is missing 'ps'" );
+                if ( definition.DE_Scene && !definition.vertexShader.empty() )
+                    return Fail( "scene material '" + definition.name + "' must use the original vertex shader" );
                 if ( definition.textures.size() > 10 )
                     return Fail( "material '" + definition.name + "' uses more than 10 custom textures (slots t32-t41)" );
                 if ( definition.pixelShaderParameters.size() > 16384 )
@@ -186,6 +188,11 @@ namespace {
                     if ( !ReadText( definition.vertexShader, "expected a vertex-shader include path" ) ) return false;
                 } else if ( key == "ps" ) {
                     if ( !ReadText( definition.pixelShader, "expected a pixel-shader include path" ) ) return false;
+                } else if ( key == "scene" ) {
+                    std::string value;
+                    if ( !ReadText( value, "expected true or false for 'scene'" ) ) return false;
+                    if ( value != "true" && value != "false" ) return Fail( "expected true or false for 'scene'" );
+                    definition.DE_Scene = value == "true";
                 } else if ( key == "ps_params" ) {
                     if ( !ParseFloatArray( definition.pixelShaderParameters ) ) return false;
                 } else if ( key == "textures" ) {

@@ -2813,6 +2813,8 @@ XRESULT D3D11GraphicsEngine::DrawSkeletalMesh( SkeletalVobInfo* vi,
     }
 
     for ( auto const& itm : dynamic_cast<SkeletalMeshVisualInfo*>(vi->VisualInfo)->SkeletalMeshes ) {
+        // DE: the late pass uses the batched skinning path. No second body in individual shadow/depth draws.
+        if ( SkeletalMeshInfo::DE_GetSceneMaterial( itm.second ) ) continue;
         BindMaterialFx( itm.first, true );
         if ( zCMaterial* mat = itm.first ) {
             if ( ActivePS && (mat->GetAniTexture()) != nullptr ) {
@@ -2937,6 +2939,7 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
     const bool isZPrepass = GetRenderingStage() == DES_Z_PRE_PASS;
     const bool isMainStage = GetRenderingStage() == DES_MAIN;
     const bool isMainReuseStage = isZPrepass || isMainStage;
+    const bool deScenePass = RenderingStage == DES_DE_SCENE_SKIN;
     bool useStructuredBones = !FeatureLevel10Compatibility;
 
     if ( useStructuredBones ) {
@@ -2993,8 +2996,8 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
 
     const auto now = Engine::GAPI->GetFrameNumber();
 
-    bool wantShader = true;
-    if ( RenderingStage != DES_GHOST ) {
+    bool wantShader = !deScenePass;
+    if ( RenderingStage != DES_GHOST && !deScenePass ) {
         bool cubeShadowPass = (graphicsState.FF_GSwitches & GSWITCH_CUBE_SHADOW) != 0;
         if ( cubeShadowPass ) {
             ActivePS = ShaderManager->GetPShader( PShaderID::PS_CubeShadow );
@@ -3020,8 +3023,10 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
     // Ensure we have correct Constantbuffer for eventual Alphatest stuff.
     auto cbFFPipelineConstantBuffer = ShaderManager->GetPShader( Resolved_DiffuseNormalmappedAlphatest )->GetInputIndex( "FFPipelineConstantBuffer" );
     
-    ShaderManager->GetPShader( Resolved_DiffuseNormalmappedAlphatest )
-        ->UpdateBuffer("FFPipelineConstantBuffer", &graphicsState, sizeof(graphicsState));
+    if ( !deScenePass ) {
+        ShaderManager->GetPShader( Resolved_DiffuseNormalmappedAlphatest )
+            ->UpdateBuffer("FFPipelineConstantBuffer", &graphicsState, sizeof(graphicsState));
+    }
     
     const bool enableShadows = Engine::GAPI->GetRendererState().RendererSettings.EnableShadows;
     const bool isMainPass = RenderingStage == DES_MAIN;
@@ -3210,8 +3215,17 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
                         }
                     }
 
+                    uint8_t deInputs = 0;
                     for ( auto const& itm : dynamic_cast<SkeletalMeshVisualInfo*>(vi->VisualInfo)->SkeletalMeshes ) {
-                        BindMaterialFx( itm.first, true );
+                        const auto* scene = SkeletalMeshInfo::DE_GetSceneMaterial( itm.second );
+                        if ( scene ) {
+                            if ( isMainStage ) deInputs |= scene->Inputs;
+                            if ( !deScenePass ) continue; // no opaque, prepass or shadow duplicate
+                            DE_BindSceneMaterial( *scene, itm.first );
+                        } else {
+                            if ( deScenePass ) continue;
+                            BindMaterialFx( itm.first, true );
+                        }
                         if ( zCMaterial* mat = itm.first ) {
                             if ( wantShader ) {
                                 if ( (mat->GetAniTexture()) != nullptr ) {
@@ -3262,6 +3276,7 @@ void D3D11GraphicsEngine::DrawSkeletalMeshVobs(
                                 numIndices / 3;
                         }
                     }
+                    if ( deInputs ) Engine::GAPI->GetTransparencyQueue().DE_AddSceneSkin( vi, deInputs );
                 }
             } else {
                 if ( model->GetMeshSoftSkinList()->NumInArray > 0 ) {
@@ -4742,6 +4757,8 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
         graph.Execute();
 
         // Store view-projection matrix only after the rendergraph, or else parts after geometry have wrong motion vectors
+        // DE: preserve last frame's world and bone matrices until the final skinned pass.
+        StoreVobPreviousTransforms();
         StorePrevViewProjMatrix();
         
         GetContext()->ClearDepthStencilView( DepthStencilBuffer->GetDepthStencilView().Get(), D3D11_CLEAR_DEPTH, 0, 0 );
@@ -4937,6 +4954,19 @@ void D3D11GraphicsEngine::DrawWorldTransparencyRun( std::span<const TransparentI
 
     int lastAlphaFunc = 0;
 
+    // DE: final HDR color and depth, no second lighting or fog on the sampled background.
+    if ( items.front().DE_SceneInputs ) {
+        UpdateRenderStates();
+        for ( const auto& item : items ) {
+            const auto& [key, mesh] = queue.GetWorldMesh( item );
+            BindMaterialFx( key.Material );
+            DE_BindSceneMaterial( *key.Info->DE_Scene, key.Material );
+            DrawVertexBufferIndexedUINT( nullptr, nullptr, mesh->Indices.size(), mesh->BaseIndexLocation );
+        }
+        BindMaterialFx( nullptr );
+        return;
+    }
+
     // Draw the list
     PsSimpleFFdata ffdata = { };
     ffdata.textureFactor = float4( 1.0f, 1.0f, 1.0f, 1.0f );
@@ -5105,7 +5135,7 @@ void D3D11GraphicsEngine::DrawWorldTransparencyDepthOnly() {
 
     bool anyDrawn = false;
     for ( auto const& item : queue.GetItems() ) {
-        if ( item.Kind != ETransparentKind::WorldMesh ||
+        if ( item.DE_SceneInputs || item.Kind != ETransparentKind::WorldMesh ||
             static_cast<EWorldTransparencyVariant>(item.SubKind) == EWorldTransparencyVariant::Portal ) {
             continue;
         }
@@ -5142,6 +5172,96 @@ void D3D11GraphicsEngine::DrawWorldTransparencyDepthOnly() {
         Engine::GAPI->GetRendererState().BlendState.SetDirty();
         UpdateRenderStates();
     }
+}
+
+std::shared_ptr<const DE_SceneMaterial> D3D11GraphicsEngine::DE_FindSceneMaterial( std::string_view name ) const {
+    return ShaderManager ? ShaderManager->DE_FindSceneMaterial( name ) : nullptr;
+}
+
+void D3D11GraphicsEngine::DE_BindSceneMaterial( const DE_SceneMaterial& material, zCMaterial* surface ) {
+    // The shader returns the final HDR pixel. A blended heat sheet must not write
+    // a solid rectangle into depth. Solid skins still need their front surface.
+    const auto alpha = surface->GetAlphaFunc();
+    const bool writeDepth = alpha != zMAT_ALPHA_FUNC_BLEND && alpha != zMAT_ALPHA_FUNC_ADD;
+    auto& depth = Engine::GAPI->GetRendererState().DepthState;
+    if ( depth.DepthWriteEnabled != writeDepth ) {
+        depth.DepthWriteEnabled = writeDepth;
+        depth.SetDirty();
+        UpdateRenderStates();
+    }
+    ActivePS = material.Shader;
+    BindActivePixelShader();
+    ShaderManager->DE_BindCustomResources( material.Runtime.get(), PShaderID::PS_Simple_FF, ActivePS );
+}
+
+// DE: one snapshot per consecutive scene run, in the existing transparency order.
+// No CPU readback. Keep the two slots separate from t0..2 (diffuse, normal, FX).
+void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> items ) {
+    if ( items.empty() ) return;
+    auto scope = RecordGraphicsEvent( GE_NAME( "DE_DrawSceneRun" ) );
+    uint8_t inputs = 0;
+    for ( const auto& item : items ) inputs |= item.DE_SceneInputs;
+    if ( !inputs ) return;
+    TextureHandle pooledScene;
+    RenderToTextureBuffer* scene = nullptr;
+    if ( inputs & DE_SceneMaterial::Color ) {
+        scene = GetHDRBackBufferSwap();
+        if ( !scene ) {
+            pooledScene = PfxRenderer->GetTempBuffer();
+            scene = pooledScene.get();
+        }
+        if ( !scene || scene == HDRBackBuffer.get() ) return;
+    }
+
+    Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
+    Context->OMSetRenderTargets( 0, nullptr, nullptr );
+    if ( scene )
+        Context->CopyResource( scene->GetTexture().Get(), HDRBackBuffer->GetTexture().Get() );
+    if ( inputs & DE_SceneMaterial::Depth ) CopyDepthStencil();
+    Context->OMSetRenderTargets( 1, HDRBackBuffer->GetRenderTargetView().GetAddressOf(),
+                                DepthStencilBuffer->GetDepthStencilView().Get() );
+    if ( scene ) scene->BindToPixelShader( Context.Get(), DE_SceneMaterial::ColorSlot );
+    if ( inputs & DE_SceneMaterial::Depth )
+        DepthStencilBufferCopy->BindToPixelShader( Context.Get(), DE_SceneMaterial::DepthSlot );
+
+    if ( inputs & DE_SceneMaterial::Frame ) {
+        VS_ExConstantBuffer_PerFrame frame;
+        PreparePerFrameConstantBuffer( frame );
+        struct {
+            XMFLOAT4X4 ViewToPreviousClip;
+            float InverseDeltaSeconds, TimeSeconds, Padding[2];
+        } data = {};
+        XMStoreFloat4x4( &data.ViewToPreviousClip,
+            XMLoadFloat4x4( &frame.PrevViewProj ) * XMMatrixInverse( nullptr, XMLoadFloat4x4( &frame.View ) ) );
+        data.InverseDeltaSeconds = 1.0f / std::max( Engine::GAPI->GetPreviousFrameTimeSec(), 1.0f / 500.0f );
+        data.TimeSeconds = Engine::GAPI->GetStableTimeSec();
+        BindDynamicCBToPixelShader( 5, AllocateDynamicCB( &data ) );
+    }
+
+    const auto& queue = Engine::GAPI->GetTransparencyQueue();
+    SetDefaultStates();
+    UpdateRenderStates();
+    switch ( items.front().Kind ) {
+    case ETransparentKind::WorldMesh:
+        DrawWorldTransparencyRun( items, EWorldTransparencyVariant::Normal );
+        break;
+    case ETransparentKind::AlphaVob:
+        DrawAlphaVobRun( items );
+        break;
+    case ETransparentKind::DE_SceneSkin: {
+        std::vector<SkeletalVobInfo*> bodies;
+        bodies.reserve( items.size() );
+        for ( const auto& item : items ) bodies.push_back( queue.DE_GetSceneSkin( item ) );
+        const auto oldStage = RenderingStage;
+        SetRenderingStage( DES_DE_SCENE_SKIN );
+        DrawSkeletalMeshVobs( bodies, FLT_MAX, false, false );
+        SetRenderingStage( oldStage );
+        break;
+    }
+    default: break;
+    }
+    ShaderManager->DE_BindCustomResources( nullptr, PShaderID::PS_Simple_FF, {} );
+    Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
 }
 
 /** One run of ghost vobs (invisible-potion / fade-out items and NPCs). */
@@ -5269,6 +5389,10 @@ void D3D11GraphicsEngine::DrawTransparencyQueue() {
 
     const size_t runs = queue.ForEachRun( [&]( ETransparentKind kind, uint8_t subKind,
         std::span<const TransparentItem> items ) {
+            if ( items.front().DE_SceneInputs ) {
+                DE_DrawSceneRun( items );
+                return;
+            }
             switch ( kind ) {
             case ETransparentKind::WorldMesh:
                 DrawWorldTransparencyRun( items, static_cast<EWorldTransparencyVariant>(subKind) );
@@ -5439,6 +5563,14 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                     transparencyQueue.AddWorldMesh( distanceSq, EWorldTransparencyVariant::Waterfall,
                         range.Key, range.Mesh );
                 }
+                continue;
+            }
+
+            // DE: water, portals and waterfalls keep their own passes.
+            if ( matType == MaterialInfo::MT_None && range.Key.Info->DE_Scene && range.Key.Info->DE_Scene->Inputs ) {
+                if ( !isZPrepass && handledWholeMeshes.insert( range.Mesh ).second )
+                    transparencyQueue.AddWorldMesh( distanceSq, EWorldTransparencyVariant::Normal,
+                        range.Key, range.Mesh, range.Key.Info->DE_Scene->Inputs );
                 continue;
             }
 
@@ -7424,8 +7556,10 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                     const auto* cachedVisual = &cache.vobVisuals[drawItem.VisualIndex];
                     const MeshKey& meshKey = drawItem.Mesh;
                     MeshInfo* meshInfo = drawItem.MeshEntry;
+                    const uint8_t deInputs = meshKey.Info && meshKey.Info->MaterialType == MaterialInfo::MT_None &&
+                        meshKey.Info->DE_Scene ? meshKey.Info->DE_Scene->Inputs : 0;
                     const bool isAlphaBlendMesh = meshKey.Material &&
-                        (meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND ||
+                        (deInputs || meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND ||
                          meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_ADD);
 
                     if ( isAlphaBlendMesh ) {
@@ -7447,7 +7581,7 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                                 const Affine3x4& world = alphaMesh.instances[i].world;
                                 const XMFLOAT3 position( world._14, world._24, world._34 );
                                 queue.AddAlphaVob( TransparencyQueue::DistanceSqFromCamera( position ),
-                                    batchIndex, static_cast<uint32_t>(i), batchKey );
+                                    batchIndex, static_cast<uint32_t>(i), batchKey, deInputs );
                             }
 
                             m_AlphaMeshes.push_back( std::move( alphaMesh ) );
@@ -7800,15 +7934,38 @@ void D3D11GraphicsEngine::DrawAlphaVobRun( std::span<const TransparentItem> item
 
             const MeshKey& mk = alphaMesh.mk;
             if ( !mk.Material ) continue;
+            MeshInfo* mi = alphaMesh.mi;
+            MeshVisualInfo* vi = alphaMesh.vi;
+
+            auto drawBatch = [&]() {
+                g_windBuffer.minHeight = vi->BBox.Min.y;
+                g_windBuffer.maxHeight = vi->BBox.Max.y;
+
+                if ( !useWindMetadata && windBuffer != INVALID_SHADER_CB_SLOT ) {
+                    BindDynamicCBToVertexShader(windBuffer, AllocateDynamicCB(&g_windBuffer));
+                }
+
+                // StartInstanceLocation is absolute in the shared instancing buffer
+                BindMaterialFx( mk.Material );
+                DrawInstanced( mi->GetMeshVertexBuffer(), mi->GetMeshIndexBuffer(), mi->Indices.size(),
+                    instancingBuffer, VobInstanceUploadStride(),
+                    instanceCount, sizeof( ExVertexStruct ),
+                    alphaMesh.StartInstanceNum + first.InstanceIndex, 0,
+                    m_FrameGeometryCache.MainVobInstancingBufferOffset );
+
+                m_AlphaVobDrawsThisFrame++;
+            };
+            if ( items.front().DE_SceneInputs ) {
+                DE_BindSceneMaterial( *mk.Info->DE_Scene, mk.Material );
+                drawBatch();
+                continue;
+            }
             zCTexture* tx = mk.Material->GetAniTexture();
             if ( !tx ) continue;
 
             // Check for alphablending on world mesh
             bool blendAdd = mk.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_ADD;
             bool blendBlend = mk.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND;
-
-            MeshInfo* mi = alphaMesh.mi;
-            MeshVisualInfo* vi = alphaMesh.vi;
 
             if ( tx->CacheIn( 0.6f ) != zRES_CACHED_IN ) {
                 continue;
@@ -7852,22 +8009,7 @@ void D3D11GraphicsEngine::DrawAlphaVobRun( std::span<const TransparentItem> item
 
             // TODO: apply MaterialInfoBuffer.Update(&mk.Info->buffer) ?
 
-            g_windBuffer.minHeight = vi->BBox.Min.y;
-            g_windBuffer.maxHeight = vi->BBox.Max.y;
-
-            if ( !useWindMetadata && windBuffer != INVALID_SHADER_CB_SLOT ) {
-                BindDynamicCBToVertexShader(windBuffer, AllocateDynamicCB(&g_windBuffer));
-            }
-
-            // StartInstanceLocation is absolute in the shared instancing buffer
-            BindMaterialFx( mk.Material );
-            DrawInstanced( mi->GetMeshVertexBuffer(), mi->GetMeshIndexBuffer(), mi->Indices.size(),
-                instancingBuffer, VobInstanceUploadStride(),
-                instanceCount, sizeof( ExVertexStruct ),
-                alphaMesh.StartInstanceNum + first.InstanceIndex, 0,
-                m_FrameGeometryCache.MainVobInstancingBufferOffset );
-
-            m_AlphaVobDrawsThisFrame++;
+            drawBatch();
         }
     }
     BindMaterialFx( nullptr );

@@ -84,7 +84,6 @@ void D3D11DeferredRenderer::AddGeometryPasses( RenderGraph& graph,
 
             engine.SetViewport( ViewportInfo( 0, 0, engine.GetResolution() ) );
 
-            engine.StoreVobPreviousTransforms();
         };
     } );
 
