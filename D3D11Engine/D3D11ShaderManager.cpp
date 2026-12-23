@@ -802,7 +802,7 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         auto ps = GetCustomPShader( definition.pixelShader, PShaderID::PS_Simple_FF );
         const uint8_t inputs = ps ? DE_SceneMaterial::Reflect( *ps ) : 0;
         if ( !inputs ) {
-            Logging::Wrn( "Scene material '{}' needs DE_SceneColor (t30), DE_SceneDepth (t31) or DE_SceneFrame (b5) in a valid PS. Keeping active materials.", definition.name );
+            Logging::Wrn( "Scene material '{}' needs DE_SceneColor (t30), DE_SceneDepth (t31) or DE_SceneFrame (b13) in a valid PS. Keeping active materials.", definition.name );
             m_CustomPShaders.swap( previousShaders );
             return;
         }

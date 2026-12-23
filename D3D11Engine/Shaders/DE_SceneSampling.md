@@ -20,13 +20,15 @@ Der Shader muss mindestens eine der folgenden Ressourcen verwenden. Eine Deklara
 | --- | --- | --- |
 | `DE_SceneColor` | t30 | HDR-Farbe vor dem Zeichnen der Gruppe |
 | `DE_SceneDepth` | t31 | Tiefe vor dem Zeichnen der Gruppe. Bei Reversed Z liegen größere Werte näher an der Kamera. |
-| `DE_SceneFrame` | b5 | Transformation vom aktuellen View-Space in den Clip-Space des vorigen Frames, Kehrwert der Framedauer und Zeit in Sekunden |
+| `DE_SceneFrame` | b13 | Transformation vom aktuellen View-Space in den Clip-Space des vorigen Frames, Kehrwert der Framedauer und Zeit in Sekunden |
 
 Verwendet der Shader nur `DE_SceneFrame`, entfällt das Kopieren beider Puffer. Bei Verzerrungen die Abtastkoordinaten auf den Bildbereich begrenzen und Verdeckungen durch Objekte im Vordergrund berücksichtigen.
 
 ## Texturen und Materialwerte
 
 Für die Gothic-Texturen und Materialkonstanten `#define DE_SCENE_SURFACE` vor `#include "DE_Scene.h"` setzen. Der Renderer bindet die Daten bei jedem Draw Call. Das Material-Alpha steht in `DE_SurfaceColor.a`. In `input.diffuse` kann der Vertexshader auch andere Daten verpacken.
+
+Im `PS_Simple`-Einstieg gibt `CUSTOM_COLOR` die fertige Farbe direkt zurück. `DE_SCENE_SURFACE` belegt dafür `t0`, `s0` und `b0`, dieselben Slots wie die Basisressourcen `TX_Texture0`, `SS_Linear` und `cbFFData` aus `PS_Simple`. Diese Basisressourcen dürfen im selben Scene-Shader nicht zusätzlich verwendet werden. Wenn der Shader beide Ressourcensätze braucht, muss die HLSL-Schnittstelle umgebaut werden.
 
 | HLSL-Name | Slot | Inhalt |
 | --- | --- | --- |
@@ -35,7 +37,7 @@ Für die Gothic-Texturen und Materialkonstanten `#define DE_SCENE_SURFACE` vor `
 | `DE_Surface` | b0 | RGBA-Farbe des ZenGin-Materials, auf 0 bis 1 normiert |
 | `DE_Material` | b2 | Werte aus `MaterialInfo`, u. a. Stärke der Normal-Map, Farbe und Rauheit |
 
-Eigene Texturen beginnen wie bisher bei t32. Die Parameter des Pixelshaders liegen auf b10, die automatisch gesetzten Parameter auf b11.
+Eigene Texturen beginnen wie bisher bei t32. Die Parameter des Pixelshaders liegen auf b10, die automatisch gesetzten Parameter auf b11. `b13` ist für `DE_SceneFrame` reserviert.
 
 ## Reihenfolge und Pufferkopien
 

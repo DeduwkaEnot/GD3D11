@@ -4924,6 +4924,7 @@ void D3D11GraphicsEngine::DrawWorldTransparencyRun( std::span<const TransparentI
     const TransparencyQueue& queue = Engine::GAPI->GetTransparencyQueue();
 
     SetDefaultStates();
+    m_LastMaterialInfo = nullptr;
     Engine::GAPI->GetRendererState().RasterizerState.CullMode = GothicRasterizerStateInfo::CM_CULL_BACK;
     Engine::GAPI->GetRendererState().RasterizerState.SetDirty();
 
@@ -5030,6 +5031,13 @@ void D3D11GraphicsEngine::DrawWorldTransparencyRun( std::span<const TransparentI
                     ActivePS->UpdateBuffer( "Atmosphere", &sky->GetAtmosphereCB(), sizeof( sky->GetAtmosphereCB() ) );
                     BindDynamicCBToPixelShader( 3, InfiniteRangeCB );
                 }
+                const int materialInfoBuffer = ActivePS->GetInputIndex( "MI_MaterialInfo" );
+                if ( materialInfoBuffer != -1 ) {
+                    ActivePS->UpdateBuffer( materialInfoBuffer, &meshKey.Info->buffer, sizeof( meshKey.Info->buffer ) );
+                    m_LastMaterialInfo = meshKey.Info;
+                } else {
+                    m_LastMaterialInfo = nullptr;
+                }
                 lastMat = mat;
             }
 
@@ -5077,8 +5085,6 @@ void D3D11GraphicsEngine::DrawWorldTransparencyRun( std::span<const TransparentI
                 zColor( mat->GetColor() ).bgra.alpha * (1.0f / 255.0f) );
 
             ActivePS->UpdateBuffer("cbFFData", &ffdata, sizeof(ffdata));
-
-            // TODO: Do we even need/use material-info for transparent meshes?
 
             // Draw the section-part
             BindMaterialFx( mat );
@@ -5213,9 +5219,9 @@ void D3D11GraphicsEngine::DE_BindSceneMaterial( const DE_SceneMaterial& material
     ActivePS = material.Shader;
     BindActivePixelShader();
     const float4 color = tint.ToFloat4();
-    ActivePS->UpdateBuffer( 0u, &color, sizeof( color ) );
+    ActivePS->UpdateBuffer( "DE_Surface", &color, sizeof( color ) );
     const auto* info = Engine::GAPI->GetMaterialInfoFrom( surface );
-    ActivePS->UpdateBuffer( 2u, &info->buffer, sizeof( info->buffer ) );
+    ActivePS->UpdateBuffer( "DE_Material", &info->buffer, sizeof( info->buffer ) );
     m_LastMaterialInfo = nullptr;
     ShaderManager->DE_BindCustomResources( material.Runtime.get(), PShaderID::PS_Simple_FF, ActivePS );
 }
@@ -5274,6 +5280,19 @@ void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> item
             DepthStencilBufferCopy->BindToPixelShader( Context.Get(), DE_SceneMaterial::DepthSlot );
     }
 
+    // Scene shaders may bind surface/custom/frame CBs that share slots with later
+    // render paths. Preserve the prior buffers and their ranged-pool offsets.
+    constexpr std::array<UINT, 5> sceneConstantBufferSlots = {
+        0, 2, 10, 11, DE_SceneMaterial::FrameSlot
+    };
+    std::array<Microsoft::WRL::ComPtr<ID3D11Buffer>, sceneConstantBufferSlots.size()> previousConstantBuffers;
+    std::array<UINT, sceneConstantBufferSlots.size()> previousFirstConstants = {};
+    std::array<UINT, sceneConstantBufferSlots.size()> previousNumConstants = {};
+    for ( size_t i = 0; i < sceneConstantBufferSlots.size(); ++i ) {
+        Context->PSGetConstantBuffers1( sceneConstantBufferSlots[i], 1,
+            previousConstantBuffers[i].GetAddressOf(), &previousFirstConstants[i], &previousNumConstants[i] );
+    }
+
     if ( inputs & DE_SceneMaterial::Frame ) {
         VS_ExConstantBuffer_PerFrame frame;
         PreparePerFrameConstantBuffer( frame );
@@ -5285,7 +5304,7 @@ void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> item
             XMLoadFloat4x4( &frame.PrevViewProj ) * XMMatrixInverse( nullptr, XMLoadFloat4x4( &frame.View ) ) );
         data.InverseDeltaSeconds = 1.0f / std::max( Engine::GAPI->GetPreviousFrameTimeSec(), 1.0f / 500.0f );
         data.TimeSeconds = Engine::GAPI->GetStableTimeSec();
-        BindDynamicCBToPixelShader( 5, AllocateDynamicCB( &data ) );
+        BindDynamicCBToPixelShader( DE_SceneMaterial::FrameSlot, AllocateDynamicCB( &data ) );
     }
 
     const auto& queue = Engine::GAPI->GetTransparencyQueue();
@@ -5313,6 +5332,11 @@ void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> item
     ShaderManager->DE_BindCustomResources( nullptr, PShaderID::PS_Simple_FF, {} );
     Context->PSSetShaderResources( 0, 3, s_nullSRVs );
     Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
+    for ( size_t i = 0; i < sceneConstantBufferSlots.size(); ++i ) {
+        auto* buffer = previousConstantBuffers[i].Get();
+        Context->PSSetConstantBuffers1( sceneConstantBufferSlots[i], 1, &buffer,
+            &previousFirstConstants[i], &previousNumConstants[i] );
+    }
 }
 
 /** One run of ghost vobs (invisible-potion / fade-out items and NPCs). */

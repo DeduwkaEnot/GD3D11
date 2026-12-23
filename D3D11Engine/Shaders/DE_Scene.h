@@ -4,7 +4,7 @@
 #define DE_SCENE_H
 Texture2D<float4> DE_SceneColor : register(t30);
 Texture2D<float> DE_SceneDepth : register(t31); // reversed Z, near > far
-cbuffer DE_SceneFrame : register(b5)
+cbuffer DE_SceneFrame : register(b13)
 {
     float4x4 DE_ViewToPreviousClip;
     float DE_InverseDeltaSeconds;
