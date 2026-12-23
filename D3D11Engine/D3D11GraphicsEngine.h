@@ -588,6 +588,8 @@ protected:
     Microsoft::WRL::ComPtr<ID3D11InfoQueue> DebugInfoQueue;   // debug builds only; drained per Present
     std::unique_ptr<RenderToTextureBuffer> DepthStencilBufferCopy;
     std::unique_ptr<RenderToTextureBuffer> HDRBackBufferSwap;
+    bool DE_ColorWarning = false;
+    bool DE_DepthWarning = false;
     void DE_DrawSceneRun( std::span<const TransparentItem> items );
     void DE_BindSceneMaterial( const DE_SceneMaterial& material, zCMaterial* surface );
 

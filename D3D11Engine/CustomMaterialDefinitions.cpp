@@ -174,6 +174,7 @@ namespace {
         }
 
         bool ParseMaterial( CustomMaterialDefinition& definition ) {
+            bool sceneSpecified = false;
             if ( !Expect( TokenKind::ObjectOpen, "expected a material object" ) ) return false;
             while ( m_Token.kind != TokenKind::ObjectClose ) {
                 if ( m_Token.kind == TokenKind::End ) return Fail( "unexpected end of file in material object" );
@@ -188,10 +189,13 @@ namespace {
                     if ( !ReadText( definition.vertexShader, "expected a vertex-shader include path" ) ) return false;
                 } else if ( key == "ps" ) {
                     if ( !ReadText( definition.pixelShader, "expected a pixel-shader include path" ) ) return false;
-                } else if ( key == "scene" ) {
+                } else if ( key == "scene_sampling" || key == "scene" ) {
+                    // DE: scene is the original spelling. Never let key order decide the result.
+                    if ( sceneSpecified ) return Fail( "duplicate scene_sampling option (including scene)" );
+                    sceneSpecified = true;
                     std::string value;
-                    if ( !ReadText( value, "expected true or false for 'scene'" ) ) return false;
-                    if ( value != "true" && value != "false" ) return Fail( "expected true or false for 'scene'" );
+                    if ( !ReadText( value, "expected true or false for 'scene_sampling'" ) ) return false;
+                    if ( value != "true" && value != "false" ) return Fail( "expected true or false for 'scene_sampling'" );
                     definition.DE_Scene = value == "true";
                 } else if ( key == "ps_params" ) {
                     if ( !ParseFloatArray( definition.pixelShaderParameters ) ) return false;

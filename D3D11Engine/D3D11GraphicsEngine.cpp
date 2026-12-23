@@ -2813,8 +2813,9 @@ XRESULT D3D11GraphicsEngine::DrawSkeletalMesh( SkeletalVobInfo* vi,
     }
 
     for ( auto const& itm : dynamic_cast<SkeletalMeshVisualInfo*>(vi->VisualInfo)->SkeletalMeshes ) {
-        // DE: the late pass uses the batched skinning path. No second body in individual shadow/depth draws.
-        if ( SkeletalMeshInfo::DE_GetSceneMaterial( itm.second ) ) continue;
+        // DE: GetVisualAlpha bypasses the main queue. Both ghost passes must draw
+        // all submeshes with Gothic's fade, just like static ghosts. Never enqueue here.
+        if ( RenderingStage != DES_GHOST && SkeletalMeshInfo::DE_GetSceneMaterial( itm.second ) ) continue;
         BindMaterialFx( itm.first, true );
         if ( zCMaterial* mat = itm.first ) {
             if ( ActivePS && (mat->GetAniTexture()) != nullptr ) {
@@ -3975,6 +3976,7 @@ namespace {
 
 /** Called when we started to render the world */
 XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
+    assert( ShaderManager->DE_IsRenderThread() );
     TracyD3D11ZoneCGX( "D3D11GraphicsEngine::OnStartWorldRendering");
 
     SetDefaultStates();
@@ -4757,8 +4759,6 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
         graph.Execute();
 
         // Store view-projection matrix only after the rendergraph, or else parts after geometry have wrong motion vectors
-        // DE: preserve last frame's world and bone matrices until the final skinned pass.
-        StoreVobPreviousTransforms();
         StorePrevViewProjMatrix();
         
         GetContext()->ClearDepthStencilView( DepthStencilBuffer->GetDepthStencilView().Get(), D3D11_CLEAR_DEPTH, 0, 0 );
@@ -5178,19 +5178,45 @@ std::shared_ptr<const DE_SceneMaterial> D3D11GraphicsEngine::DE_FindSceneMateria
     return ShaderManager ? ShaderManager->DE_FindSceneMaterial( name ) : nullptr;
 }
 
+// Only solid or clipped surfaces may occlude later transparency. A shader
+// using TEST is responsible for clip(), since the output is a final HDR color.
+static bool DE_WritesSceneDepth( int mode, uint8_t alpha ) {
+    return mode == zMAT_ALPHA_FUNC_NONE || mode == zMAT_ALPHA_FUNC_TEST ||
+        (mode == zMAT_ALPHA_FUNC_MAT_DEFAULT && alpha == 255);
+}
+
 void D3D11GraphicsEngine::DE_BindSceneMaterial( const DE_SceneMaterial& material, zCMaterial* surface ) {
-    // The shader returns the final HDR pixel. A blended heat sheet must not write
-    // a solid rectangle into depth. Solid skins still need their front surface.
-    const auto alpha = surface->GetAlphaFunc();
-    const bool writeDepth = alpha != zMAT_ALPHA_FUNC_BLEND && alpha != zMAT_ALPHA_FUNC_ADD;
-    auto& depth = Engine::GAPI->GetRendererState().DepthState;
-    if ( depth.DepthWriteEnabled != writeDepth ) {
-        depth.DepthWriteEnabled = writeDepth;
-        depth.SetDirty();
-        UpdateRenderStates();
+    assert( ShaderManager->DE_IsRenderThread() );
+    zColor tint( surface->GetColor() );
+    const bool writeDepth = DE_WritesSceneDepth( surface->GetAlphaFunc(), tint.bgra.alpha );
+    auto& rs = Engine::GAPI->GetRendererState();
+    if ( rs.BlendState.BlendEnabled ) {
+        rs.BlendState.SetDefault();
+        rs.BlendState.SetDirty();
     }
+    if ( rs.DepthState.DepthWriteEnabled != writeDepth ) {
+        rs.DepthState.DepthWriteEnabled = writeDepth;
+        rs.DepthState.SetDirty();
+    }
+    UpdateRenderStates();
+
+    // Do not select a regular shader here or inherit the last draw's wet maps.
+    auto* texture = surface->GetAniTexture();
+    auto* maps = texture && texture->CacheIn( 0.6f ) == zRES_CACHED_IN ? texture->GetSurface() : nullptr;
+    ID3D11ShaderResourceView* srvs[] = {
+        maps ? GetSrvFromGfx( maps->GetEngineTexture() ) : GetSrvFromGfx( BlackTexture.get() ),
+        maps ? GetSrvFromGfx( maps->GetNormalmap() ) : nullptr,
+        maps ? GetSrvFromGfx( maps->GetFxMap() ) : nullptr
+    };
+    Context->PSSetShaderResources( 0, 3, srvs );
+
     ActivePS = material.Shader;
     BindActivePixelShader();
+    const float4 color = tint.ToFloat4();
+    ActivePS->UpdateBuffer( 0u, &color, sizeof( color ) );
+    const auto* info = Engine::GAPI->GetMaterialInfoFrom( surface );
+    ActivePS->UpdateBuffer( 2u, &info->buffer, sizeof( info->buffer ) );
+    m_LastMaterialInfo = nullptr;
     ShaderManager->DE_BindCustomResources( material.Runtime.get(), PShaderID::PS_Simple_FF, ActivePS );
 }
 
@@ -5202,27 +5228,51 @@ void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> item
     uint8_t inputs = 0;
     for ( const auto& item : items ) inputs |= item.DE_SceneInputs;
     if ( !inputs ) return;
+    // Check resources before changing OM/SRV state. Frame-only runs need no copy.
     TextureHandle pooledScene;
     RenderToTextureBuffer* scene = nullptr;
+    const bool needDepth = (inputs & DE_SceneMaterial::Depth) != 0;
+    auto validCopy = []( auto* source, auto* copy ) {
+        return source && copy && source->GetTexture() && copy->GetTexture() && copy->GetShaderResView() &&
+            source->GetTexture().Get() != copy->GetTexture().Get() &&
+            source->GetSizeX() == copy->GetSizeX() && source->GetSizeY() == copy->GetSizeY();
+    };
     if ( inputs & DE_SceneMaterial::Color ) {
         scene = GetHDRBackBufferSwap();
-        if ( !scene ) {
+        if ( !validCopy( HDRBackBuffer.get(), scene ) && PfxRenderer ) {
             pooledScene = PfxRenderer->GetTempBuffer();
             scene = pooledScene.get();
         }
-        if ( !scene || scene == HDRBackBuffer.get() ) return;
+        if ( !validCopy( HDRBackBuffer.get(), scene ) ) {
+            if ( !DE_ColorWarning )
+                Logging::Wrn( "Scene sampling: no independent HDR copy (swap/pool unavailable or invalid), skipping {} draws.", items.size() );
+            DE_ColorWarning = true;
+            return;
+        }
+        DE_ColorWarning = false;
+    }
+    if ( needDepth ) {
+        if ( !validCopy( DepthStencilBuffer.get(), DepthStencilBufferCopy.get() ) ) {
+            if ( !DE_DepthWarning )
+                Logging::Wrn( "Scene sampling: missing or invalid depth copy, skipping {} draws.", items.size() );
+            DE_DepthWarning = true;
+            return;
+        }
+        DE_DepthWarning = false;
     }
 
-    Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
-    Context->OMSetRenderTargets( 0, nullptr, nullptr );
-    if ( scene )
-        Context->CopyResource( scene->GetTexture().Get(), HDRBackBuffer->GetTexture().Get() );
-    if ( inputs & DE_SceneMaterial::Depth ) CopyDepthStencil();
-    Context->OMSetRenderTargets( 1, HDRBackBuffer->GetRenderTargetView().GetAddressOf(),
-                                DepthStencilBuffer->GetDepthStencilView().Get() );
-    if ( scene ) scene->BindToPixelShader( Context.Get(), DE_SceneMaterial::ColorSlot );
-    if ( inputs & DE_SceneMaterial::Depth )
-        DepthStencilBufferCopy->BindToPixelShader( Context.Get(), DE_SceneMaterial::DepthSlot );
+    if ( scene || needDepth ) {
+        Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
+        Context->OMSetRenderTargets( 0, nullptr, nullptr );
+        if ( scene )
+            Context->CopyResource( scene->GetTexture().Get(), HDRBackBuffer->GetTexture().Get() );
+        if ( needDepth ) CopyDepthStencil();
+        Context->OMSetRenderTargets( 1, HDRBackBuffer->GetRenderTargetView().GetAddressOf(),
+                                    DepthStencilBuffer->GetDepthStencilView().Get() );
+        if ( scene ) scene->BindToPixelShader( Context.Get(), DE_SceneMaterial::ColorSlot );
+        if ( needDepth )
+            DepthStencilBufferCopy->BindToPixelShader( Context.Get(), DE_SceneMaterial::DepthSlot );
+    }
 
     if ( inputs & DE_SceneMaterial::Frame ) {
         VS_ExConstantBuffer_PerFrame frame;
@@ -5261,6 +5311,7 @@ void D3D11GraphicsEngine::DE_DrawSceneRun( std::span<const TransparentItem> item
     default: break;
     }
     ShaderManager->DE_BindCustomResources( nullptr, PShaderID::PS_Simple_FF, {} );
+    Context->PSSetShaderResources( 0, 3, s_nullSRVs );
     Context->PSSetShaderResources( DE_SceneMaterial::ColorSlot, 2, s_nullSRVs );
 }
 
@@ -5372,6 +5423,19 @@ void D3D11GraphicsEngine::CollectTransparencyQueue() {
     queue.Sort( !renderSettings.SortedTransparency );
 }
 
+// DE: only a skin queued for a later draw needs last frame's pose past geometry.
+// This also covers the compatibility path which uploads bones via constant buffers.
+static void DE_StoreSkinPose( SkeletalVobInfo* skin ) {
+    auto* model = static_cast<zCModel*>( skin->Vob->GetVisual() );
+    if ( !model ) return;
+    const auto scale = XMMatrixScalingFromVector( model->GetModelScaleXM() );
+    XMStoreFloat4x4( &skin->PrevWorldMatrix, skin->Vob->GetWorldMatrixXM() * scale );
+    static std::vector<XMFLOAT4X4> transforms;
+    transforms.clear();
+    model->GetBoneTransforms( &transforms );
+    skin->StorePreviousTransforms( transforms );
+}
+
 /** Replays the sorted queue, one call per maximal same-kind run. */
 void D3D11GraphicsEngine::DrawTransparencyQueue() {
     TracyD3D11ZoneCGX( "D3D11GraphicsEngine::DrawTransparencyQueue" );
@@ -5416,6 +5480,9 @@ void D3D11GraphicsEngine::DrawTransparencyQueue() {
                 break;
             }
         } );
+
+    for ( auto* skin : queue.DE_LateSkins() )
+        DE_StoreSkinPose( skin );
 
     DrawWorldTransparencyDepthOnly();
 
@@ -7738,7 +7805,8 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                     bool clear = true;
                     for ( auto& [meshKey, _] : cv.Visual->MeshesByTexture ) {
                         if ( meshKey.Material &&
-                            (meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND ||
+                            ((meshKey.Info && meshKey.Info->MaterialType == MaterialInfo::MT_None && meshKey.Info->DE_Scene) ||
+                                meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_BLEND ||
                                 meshKey.Material->GetAlphaFunc() == zMAT_ALPHA_FUNC_ADD) ) {
                             clear = false;
                             break;
@@ -7762,18 +7830,16 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
             // Mobs use zengine functions for binding textures so let's reset zengine texture state
             Engine::GAPI->ResetRenderStates();
 
-            static std::vector<XMFLOAT4X4> bones = {};
-
             DrawSkeletalMeshVobs( m_FrameGeometryCache.cachedMobs, FLT_MAX, true, true );
+            const auto& queue = Engine::GAPI->GetTransparencyQueue();
             for ( SkeletalVobInfo* mob : m_FrameGeometryCache.cachedMobs ) {
-                zCModel* model = static_cast<zCModel*>(mob->Vob->GetVisual());
-                XMMATRIX scale = XMMatrixScalingFromVector( model->GetModelScaleXM() );
-                XMMATRIX world = mob->Vob->GetWorldMatrixXM() * scale;
-                XMStoreFloat4x4( &mob->PrevWorldMatrix, world );
-
-                model->GetBoneTransforms( &bones );
-                mob->StorePreviousTransforms( bones );
-                bones.clear();
+                if ( isZPrepass ) {
+                    auto* visual = static_cast<SkeletalMeshVisualInfo*>( mob->VisualInfo );
+                    if ( visual && visual->GetIsReady() && std::ranges::any_of( visual->SkeletalMeshes,
+                        []( const auto& group ) { return SkeletalMeshInfo::DE_GetSceneMaterial( group.second ) != nullptr; } ) )
+                        continue;
+                }
+                if ( !queue.DE_IsLateSkin( mob ) ) DE_StoreSkinPose( mob );
             }
         }
 
@@ -8503,7 +8569,7 @@ XRESULT D3D11GraphicsEngine::OnKeyDown( unsigned int key ) {
 
     case VK_DECIMAL:
         Engine::GAPI->PrintMessageTimed( INT2( 30, 30 ), "Reloading CustomMaterials.json..." );
-        ShaderManager->ReloadCustomMaterials();
+        ShaderManager->DE_RequestMaterialReload();
         break;
 #endif
 
@@ -10294,22 +10360,12 @@ void D3D11GraphicsEngine::StoreVobPreviousTransforms() {
         vob->StorePreviousTransform();
     }
 
-    // Store transforms for skeletal meshes
-    static std::vector<XMFLOAT4X4> transforms;
-    for ( SkeletalVobInfo* skelVob : Engine::GAPI->GetAnimatedSkeletalMeshVobs() ) {
-        zCModel* model = static_cast<zCModel*>(skelVob->Vob->GetVisual());
-        if ( model ) {
-            // Store world matrix with scale (same as in DrawSkeletalMeshVob)
-            XMMATRIX scale = XMMatrixScalingFromVector( model->GetModelScaleXM() );
-            XMMATRIX world = skelVob->Vob->GetWorldMatrixXM() * scale;
-            XMStoreFloat4x4( &skelVob->PrevWorldMatrix, world );
-
-            transforms.clear();
-            model->GetBoneTransforms( &transforms );
-            skelVob->StorePreviousTransforms( transforms );
-        }
+    // Animated bodies with scene submeshes will be stored once in DrawTransparencyQueue.
+    const auto& queue = Engine::GAPI->GetTransparencyQueue();
+    for ( auto* skin : Engine::GAPI->GetAnimatedSkeletalMeshVobs() ) {
+        if ( !queue.DE_IsLateSkin( skin ) ) DE_StoreSkinPose( skin );
     }
-    
+
     for (auto dynVob : Engine::GAPI->GetDynamicallyAddedVobs()) {
         dynVob->StorePreviousTransform();
     }

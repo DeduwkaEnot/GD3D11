@@ -220,7 +220,6 @@ D3D11ShaderManager::D3D11ShaderManager()
     , HDShaders( static_cast<size_t>(HDShaderID::COUNT) )
     , GShaders( static_cast<size_t>(GShaderID::COUNT) )
     , CShaders( static_cast<size_t>(CShaderID::COUNT) )
-    , ShaderCategoriesToReloadNextFrame( ShaderCategory::None )
 {
 }
 
@@ -478,6 +477,7 @@ XRESULT D3D11ShaderManager::CompileShader( ShaderInfo& si ) {
 
 /** Loads/Compiles Shaderes from list */
 XRESULT D3D11ShaderManager::LoadShaders( ShaderCategory categories ) {
+    if ( !DE_IsRenderThread() ) return ReloadShaders( categories );
     // Temporarily disable multi-core shader compilation
 
     /*size_t numThreads = std::thread::hardware_concurrency();
@@ -531,17 +531,21 @@ XRESULT D3D11ShaderManager::LoadShaders( ShaderCategory categories ) {
 
 /** Deletes all shaders and loads them again */
 XRESULT D3D11ShaderManager::ReloadShaders( ShaderCategory categories ) {
-    ShaderCategoriesToReloadNextFrame |= categories;
+    ShaderCategoriesToReloadNextFrame.fetch_or( static_cast<uint32_t>( categories ) );
 
     return XR_SUCCESS;
 }
 
 /** Called on frame start */
 XRESULT D3D11ShaderManager::OnFrameStart() {
-    if ( ShaderCategoriesToReloadNextFrame != ShaderCategory::None ) {
-        LoadShaders( ShaderCategoriesToReloadNextFrame );
-        ShaderCategoriesToReloadNextFrame = ShaderCategory::None;
-    }
+    // Publish before building any render queues. LoadShaders also reloads the materials.
+    if ( !DE_IsRenderThread() ) return XR_SUCCESS;
+    const bool materials = DE_ReloadPending.exchange( false );
+    const auto categories = static_cast<ShaderCategory>( ShaderCategoriesToReloadNextFrame.exchange( 0 ) );
+    if ( categories != ShaderCategory::None )
+        LoadShaders( categories );
+    else if ( materials )
+        ReloadCustomMaterials();
 
     return XR_SUCCESS;
 }
@@ -764,12 +768,18 @@ void D3D11ShaderManager::DE_BindCustomResources( CustomMaterialRuntime* material
 
 std::shared_ptr<const DE_SceneMaterial> D3D11ShaderManager::DE_FindSceneMaterial( std::string_view name ) const {
     std::shared_lock lock( DE_SceneLock );
+    if ( !DE_LayoutInUse.load( std::memory_order_relaxed ) )
+        DE_LayoutInUse.store( true, std::memory_order_relaxed );
     if ( DE_SceneSlots.empty() ) return nullptr;
     const auto it = DE_SceneSlots.find( NormalizeCustomMaterialName( name ) );
     return it == DE_SceneSlots.end() ? nullptr : it->second;
 }
 
 void D3D11ShaderManager::ReloadCustomMaterials() {
+    if ( !DE_IsRenderThread() ) {
+        DE_RequestMaterialReload();
+        return;
+    }
     const std::filesystem::path configPath = std::filesystem::path( Engine::GAPI->GetStartDirectory() ) /
         "system" / "GD3D11" / "shaders" / "CustomMaterials.json";
     std::error_code ec;
@@ -792,7 +802,7 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         auto ps = GetCustomPShader( definition.pixelShader, PShaderID::PS_Simple_FF );
         const uint8_t inputs = ps ? DE_SceneMaterial::Reflect( *ps ) : 0;
         if ( !inputs ) {
-            Logging::Wrn( "Scene material '{}' needs a valid PS with DE_SceneColor (t30) or DE_SceneDepth (t31). Keeping active materials.", definition.name );
+            Logging::Wrn( "Scene material '{}' needs DE_SceneColor (t30), DE_SceneDepth (t31) or DE_SceneFrame (b5) in a valid PS. Keeping active materials.", definition.name );
             m_CustomPShaders.swap( previousShaders );
             return;
         }
@@ -805,6 +815,29 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         scenes.emplace( key, DE_SceneMaterial{ std::move( ps ), inputs, std::move( runtime ) } );
     }
 
+    // DE: world conversion bakes e.g. ignoreSunLight into vertex alpha. Never publish
+    // a partial remap: even a cached miss would otherwise disagree with the new layout.
+    {
+        std::unique_lock lock( DE_SceneLock );
+        if ( DE_LayoutInUse.load( std::memory_order_relaxed ) ) {
+            if ( scenes.size() != DE_SceneSlots.size() ||
+                 std::any_of( scenes.begin(), scenes.end(), [&]( const auto& it ) {
+                     return !DE_SceneSlots.contains( it.first );
+                 } ) ) {
+                m_CustomPShaders.swap( previousShaders );
+                Logging::Wrn( "Scene material assignments changed after mesh lookup. Restart the game to apply them. Keeping all active materials." );
+                return;
+            }
+        } else {
+            DE_SceneSlots.clear();
+        }
+        for ( auto& [key, material] : scenes ) {
+            auto& slot = DE_SceneSlots[key];
+            if ( !slot ) slot = std::make_shared<DE_SceneMaterial>();
+            *slot = std::move( material );
+        }
+    }
+
     DE_BindCustomResources( nullptr, PShaderID::PS_Simple_FF, {} );
     m_CustomMaterials.clear();
     m_CustomVShaders.clear();
@@ -815,17 +848,6 @@ void D3D11ShaderManager::ReloadCustomMaterials() {
         CustomMaterialRuntime runtime;
         runtime.definition = std::move( definition );
         m_CustomMaterials.emplace( key, std::move( runtime ) );
-    }
-    {
-        std::unique_lock lock( DE_SceneLock );
-        for ( auto& [key, slot] : DE_SceneSlots ) {
-            if ( !scenes.contains( key ) ) *slot = {};
-        }
-        for ( auto& [key, material] : scenes ) {
-            auto& slot = DE_SceneSlots[key];
-            if ( !slot ) slot = std::make_shared<DE_SceneMaterial>();
-            *slot = std::move( material );
-        }
     }
     if ( !definitions.empty() )
         Logging::Inf( "Loaded {} custom material definitions ({} scene).", definitions.size(), scenes.size() );

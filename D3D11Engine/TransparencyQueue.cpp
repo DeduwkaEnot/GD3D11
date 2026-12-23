@@ -72,10 +72,14 @@ void TransparencyQueue::AddIndexed( float distanceSq, ETransparentKind kind, uin
     AlphaVobs.push_back( { index0, index1 } );
 }
 
+bool TransparencyQueue::DE_IsLateSkin( SkeletalVobInfo* vob ) const {
+    return !DE_SceneSkins.empty() && std::ranges::find( DE_SceneSkins, vob ) != DE_SceneSkins.end();
+}
+
 void TransparencyQueue::DE_AddSceneSkin( SkeletalVobInfo* vob, uint8_t deInputs ) {
     if ( !deInputs ) return;
     // A visible body can contain several tagged submeshes or be submitted twice.
-    if ( std::ranges::find( DE_SceneSkins, vob ) != DE_SceneSkins.end() ) return;
+    if ( DE_IsLateSkin( vob ) ) return;
     Items.push_back( { DistanceSqFromCamera( vob->Vob->GetPositionWorld() ), 0,
         static_cast<uint32_t>(DE_SceneSkins.size()), ETransparentKind::DE_SceneSkin, 0, deInputs } );
     DE_SceneSkins.push_back( vob );

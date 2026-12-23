@@ -12,6 +12,26 @@ cbuffer DE_SceneFrame : register(b5)
     float2 DE_Padding;
 };
 
+// Define DE_SCENE_SURFACE before including this file to use the standard surface.
+// Input.diffuse can carry packed VS data. Get ZenGin material alpha from DE_SurfaceColor.a.
+#ifdef DE_SCENE_SURFACE
+Texture2D<float4> DE_DiffuseMap : register(t0);
+Texture2D<float4> DE_NormalMap  : register(t1);
+Texture2D<float4> DE_FxMap      : register(t2);
+SamplerState DE_SurfaceSampler  : register(s0);
+cbuffer DE_Surface : register(b0)
+{
+    float4 DE_SurfaceColor;
+};
+cbuffer DE_Material : register(b2)
+{
+    float DE_SpecularIntensity, DE_SpecularPower, DE_NormalStrength, DE_Displacement;
+    float4 DE_MaterialColor;
+    float DE_Roughness;
+    float3 DE_MaterialPad;
+};
+#endif
+
 // Match VS_ExPacked, VS_ExInstancedObj and VS_ExSkeletal (including order).
 struct DE_ScenePSInput
 {

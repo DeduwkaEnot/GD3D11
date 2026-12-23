@@ -2,7 +2,7 @@
     "materials": [
         {
             "name": "DE_CHAMELEON",
-            "scene": true,
+            "scene_sampling": true,
             "ps": "DE_PS_Refraction.hlsl",
             "ps_params": [30, 35]
         }

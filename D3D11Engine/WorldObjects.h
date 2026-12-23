@@ -254,8 +254,9 @@ struct SkeletalMeshInfo {
     // DE: set during extraction, shared by every draw in this material group.
     std::shared_ptr<const DE_SceneMaterial> DE_Scene;
     static const DE_SceneMaterial* DE_GetSceneMaterial( const std::vector<std::unique_ptr<SkeletalMeshInfo>>& meshes ) {
-        const auto* slot = meshes.empty() ? nullptr : meshes.front()->DE_Scene.get();
-        return slot && slot->Inputs ? slot : nullptr;
+        // An established slot cannot be removed while extracted meshes exist.
+        // Shadow workers only inspect its identity, never mutable shader fields.
+        return meshes.empty() ? nullptr : meshes.front()->DE_Scene.get();
     }
 
     SkeletalMeshInfo() = default;
